@@ -2,8 +2,10 @@
 //! and direct Win32 input control services exposed over HTTP and low-latency WebSocket.
 
 use crate::core::logx;
+use crate::core::target::TargetManager;
 use crate::input::CommandExecutor;
 use crate::media::capture::{self, CapturedFrame};
+use crate::platform::win32;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -99,11 +101,15 @@ pub fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (u16, u8, u8) {
 }
 
 /// Acquire the current frame:
-/// - If a live stream/recording is active and cached frame is fresh (<= 1500ms) and caller didn't
-///   request `fresh=true` or native screen resolution, return the zero-copy live stream frame.
+/// - If a live stream/recording is active for the matching target (bound window or desktop) and
+///   cached frame is fresh (<= 1500ms) and caller didn't request `fresh=true` or native screen
+///   resolution, return the zero-copy live stream frame.
+/// - Otherwise, if `bound_hwnd` is `Some(hwnd)` and `coord_space != "screen"`, capture directly
+///   from that bound window (WGC with PrintWindow fallback).
 /// - Otherwise take an instant desktop screenshot via Win32 GDI.
 pub fn acquire_frame(
     latest_frame: &Arc<Mutex<Option<Arc<CapturedFrame>>>>,
+    bound_hwnd: Option<usize>,
     fresh: bool,
     coord_space: &str,
     req_w: Option<i32>,
@@ -111,26 +117,34 @@ pub fn acquire_frame(
 ) -> Result<Arc<CapturedFrame>, String> {
     let want_screen = coord_space.eq_ignore_ascii_case("screen");
     let custom_size = req_w.is_some() || req_h.is_some();
+    let effective_hwnd = if want_screen { None } else { bound_hwnd };
 
     if !fresh && !want_screen && !custom_size {
         if let Ok(g) = latest_frame.lock() {
             if let Some(ref f) = *g {
-                if f.age_ms() <= LIVE_FRAME_MAX_AGE_MS {
+                if f.age_ms() <= LIVE_FRAME_MAX_AGE_MS && f.target_hwnd == effective_hwnd {
                     return Ok(f.clone());
                 }
             }
         }
     }
 
-    let (w, h) = if want_screen {
-        (req_w.unwrap_or(0), req_h.unwrap_or(0))
+    let frame = if let Some(hwnd) = effective_hwnd {
+        let w = req_w.unwrap_or(DEFAULT_FRAME_W).clamp(16, 4096);
+        let h = req_h.unwrap_or(DEFAULT_FRAME_H).clamp(16, 4096);
+        Arc::new(capture::capture_window_frame(hwnd as win32::HWND, w, h)?)
     } else {
-        (
-            req_w.unwrap_or(DEFAULT_FRAME_W).clamp(16, 4096),
-            req_h.unwrap_or(DEFAULT_FRAME_H).clamp(16, 4096),
-        )
+        let (w, h) = if want_screen {
+            (req_w.unwrap_or(0), req_h.unwrap_or(0))
+        } else {
+            (
+                req_w.unwrap_or(DEFAULT_FRAME_W).clamp(16, 4096),
+                req_h.unwrap_or(DEFAULT_FRAME_H).clamp(16, 4096),
+            )
+        };
+        Arc::new(capture::capture_desktop_frame(w, h)?)
     };
-    let frame = Arc::new(capture::capture_desktop_frame(w, h)?);
+
     if !want_screen && !custom_size {
         if let Ok(mut g) = latest_frame.lock() {
             *g = Some(frame.clone());
@@ -527,10 +541,11 @@ impl OcrWorkerPool {
 /// Persistent direct Win32 input executor exposed to HTTP & WebSocket APIs.
 pub struct DirectInputController {
     executor: Mutex<CommandExecutor>,
+    target: Arc<TargetManager>,
 }
 
 impl DirectInputController {
-    pub fn new() -> Self {
+    pub fn new(target: Arc<TargetManager>) -> Self {
         let geo = capture::primary_monitor_geometry();
         let exec = CommandExecutor::new(
             DEFAULT_FRAME_W,
@@ -545,6 +560,7 @@ impl DirectInputController {
         );
         Self {
             executor: Mutex::new(exec),
+            target,
         }
     }
 
@@ -559,18 +575,35 @@ impl DirectInputController {
             .executor
             .lock()
             .map_err(|_| "DirectInput lock poisoned".to_string())?;
-        let geo = capture::primary_monitor_geometry();
-        exec.screen_origin_x = geo.origin_x;
-        exec.screen_origin_y = geo.origin_y;
-        exec.screen_w = geo.width.max(1);
-        exec.screen_h = geo.height.max(1);
-
-        if coord_space.eq_ignore_ascii_case("screen") {
-            exec.frame_w = exec.screen_w;
-            exec.frame_h = exec.screen_h;
+        let want_screen = coord_space.eq_ignore_ascii_case("screen");
+        let bound = if want_screen {
+            None
         } else {
+            self.target.current()
+        };
+
+        if let Some(ref b) = bound {
+            exec.set_target_hwnd(Some(b.hwnd as win32::HWND));
+            exec.screen_origin_x = 0;
+            exec.screen_origin_y = 0;
+            exec.screen_w = b.client_w.max(1);
+            exec.screen_h = b.client_h.max(1);
             exec.frame_w = DEFAULT_FRAME_W;
             exec.frame_h = DEFAULT_FRAME_H;
+        } else {
+            exec.set_target_hwnd(None);
+            let geo = capture::primary_monitor_geometry();
+            exec.screen_origin_x = geo.origin_x;
+            exec.screen_origin_y = geo.origin_y;
+            exec.screen_w = geo.width.max(1);
+            exec.screen_h = geo.height.max(1);
+            if want_screen {
+                exec.frame_w = exec.screen_w;
+                exec.frame_h = exec.screen_h;
+            } else {
+                exec.frame_w = DEFAULT_FRAME_W;
+                exec.frame_h = DEFAULT_FRAME_H;
+            }
         }
 
         if exec.held_button_names().is_empty() {
@@ -601,7 +634,8 @@ impl DirectInputController {
         let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
         Ok(json!({
             "results": results,
-            "coord_space": if coord_space.eq_ignore_ascii_case("screen") { "screen" } else { "frame" },
+            "coord_space": if want_screen { "screen" } else { "frame" },
+            "target": bound,
             "frame_size": [exec.frame_w, exec.frame_h],
             "screen_size": [exec.screen_w, exec.screen_h],
             "cursor": [exec.cur_x, exec.cur_y],
@@ -630,16 +664,27 @@ impl DirectInputController {
             .executor
             .lock()
             .map_err(|_| "DirectInput lock poisoned".to_string())?;
-        let geo = capture::primary_monitor_geometry();
-        exec.screen_origin_x = geo.origin_x;
-        exec.screen_origin_y = geo.origin_y;
-        exec.screen_w = geo.width.max(1);
-        exec.screen_h = geo.height.max(1);
+        let bound = self.target.current();
+        if let Some(ref b) = bound {
+            exec.set_target_hwnd(Some(b.hwnd as win32::HWND));
+            exec.screen_origin_x = 0;
+            exec.screen_origin_y = 0;
+            exec.screen_w = b.client_w.max(1);
+            exec.screen_h = b.client_h.max(1);
+        } else {
+            exec.set_target_hwnd(None);
+            let geo = capture::primary_monitor_geometry();
+            exec.screen_origin_x = geo.origin_x;
+            exec.screen_origin_y = geo.origin_y;
+            exec.screen_w = geo.width.max(1);
+            exec.screen_h = geo.height.max(1);
+        }
         exec.frame_w = DEFAULT_FRAME_W;
         exec.frame_h = DEFAULT_FRAME_H;
         exec.sync_cursor_from_os();
         let (sx, sy) = exec.frame_to_screen(exec.cur_x, exec.cur_y);
         Ok(json!({
+            "target": bound,
             "frame_size": [exec.frame_w, exec.frame_h],
             "screen_size": [exec.screen_w, exec.screen_h],
             "screen_origin": [exec.screen_origin_x, exec.screen_origin_y],
@@ -697,6 +742,7 @@ mod tests {
             screen_h: 1080,
             captured_at_ms: 0,
             source: "screenshot",
+            target_hwnd: None,
         };
         let pts = sample_pixels(&frame, &[Point { x: 2, y: 1 }]);
         assert_eq!(pts[0]["r"], 250);

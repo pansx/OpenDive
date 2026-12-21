@@ -19,7 +19,13 @@ pub fn send_inputs(items: &[win32::INPUT]) {
     }
 }
 
-pub fn hit_child(root: win32::HWND, sx: i32, sy: i32) -> (win32::HWND, i32, i32) {
+/// Resolve the deepest visible child window at client coordinates `(cx, cy)` relative to `root`,
+/// returning `(child_hwnd, child_client_x, child_client_y)`. Falls back to `(root, cx, cy)`.
+pub fn hit_child(root: win32::HWND, cx: i32, cy: i32) -> (win32::HWND, i32, i32) {
+    let mut screen_pt = win32::POINT { x: cx, y: cy };
+    if unsafe { win32::ClientToScreen(root, &mut screen_pt) } == 0 {
+        return (root, cx, cy);
+    }
     struct Ctx {
         sx: i32,
         sy: i32,
@@ -28,6 +34,9 @@ pub fn hit_child(root: win32::HWND, sx: i32, sy: i32) -> (win32::HWND, i32, i32)
     }
     unsafe extern "system" fn cb(ch: win32::HWND, lp: win32::LPARAM) -> win32::BOOL {
         let ctx = &mut *(lp as *mut Ctx);
+        if win32::IsWindowVisible(ch) == 0 {
+            return 1;
+        }
         let mut r = win32::RECT::default();
         if win32::GetWindowRect(ch, &mut r) != 0
             && ctx.sx >= r.left
@@ -36,23 +45,29 @@ pub fn hit_child(root: win32::HWND, sx: i32, sy: i32) -> (win32::HWND, i32, i32)
             && ctx.sy < r.bottom
         {
             let area = (r.right - r.left) as i64 * (r.bottom - r.top) as i64;
-            if area < ctx.best_area {
-                ctx.best_area = area;
-                ctx.best = Some((ch, ctx.sx - r.left, ctx.sy - r.top));
+            if area > 0 && area < ctx.best_area {
+                let mut child_pt = win32::POINT {
+                    x: ctx.sx,
+                    y: ctx.sy,
+                };
+                if win32::ScreenToClient(ch, &mut child_pt) != 0 {
+                    ctx.best_area = area;
+                    ctx.best = Some((ch, child_pt.x, child_pt.y));
+                }
             }
         }
         1
     }
     let mut ctx = Ctx {
-        sx,
-        sy,
+        sx: screen_pt.x,
+        sy: screen_pt.y,
         best_area: i64::MAX,
         best: None,
     };
     unsafe {
         win32::EnumChildWindows(root, Some(cb), (&mut ctx as *mut Ctx) as win32::LPARAM);
     }
-    ctx.best.unwrap_or((root, sx, sy))
+    ctx.best.unwrap_or((root, cx, cy))
 }
 
 pub fn is_extended_vk(vk: u16) -> bool {

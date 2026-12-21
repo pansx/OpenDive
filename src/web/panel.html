@@ -1430,6 +1430,66 @@
       font-family: ui-monospace, Consolas, monospace;
     }
 
+    /* Target Window Picker */
+    .target-btn {
+      max-width: 210px;
+    }
+    .target-btn-label {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 148px;
+      display: inline-block;
+    }
+    .target-btn.bound {
+      background: var(--ok-soft);
+      border-color: rgba(5, 150, 105, 0.36);
+      color: var(--ok);
+    }
+    .target-btn.bound:hover:not(:disabled) {
+      background: var(--ok-soft);
+      border-color: var(--ok);
+    }
+    .target-controls-row {
+      display: grid;
+      grid-template-columns: 1fr 230px;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .target-mode-note {
+      margin-bottom: 10px;
+      padding: 8px 11px;
+      border-radius: 9px;
+      background: var(--warn-soft);
+      border: 1px solid rgba(217, 119, 6, 0.30);
+      color: var(--warn);
+      font-size: 12px;
+      line-height: 1.45;
+    }
+    .target-mode-note[hidden] { display: none; }
+    .target-win-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 9px 12px;
+      border-radius: 11px;
+      border: 1px solid var(--border);
+      background: var(--bg-subtle);
+      transition: border-color 0.14s ease, background 0.14s ease;
+    }
+    .target-win-item:hover {
+      border-color: var(--border-strong);
+      background: var(--bg-hover);
+    }
+    .target-win-item.active {
+      border-color: rgba(5, 150, 105, 0.45);
+      background: var(--ok-soft);
+    }
+    @media (max-width: 640px) {
+      .target-controls-row { grid-template-columns: 1fr; }
+    }
+
     .char-counter {
       font-size: 11.5px;
       color: var(--muted);
@@ -2043,6 +2103,10 @@
                   <span class="rec-blink"></span>
                   <span>REC 录像中</span>
                 </button>
+                <button type="button" class="btn sm target-btn" id="btn-open-target" title="绑定后台窗口或切换全屏桌面模式">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="18" x2="12" y2="21"/></svg>
+                  <span id="target-btn-label" class="target-btn-label">全屏桌面</span>
+                </button>
                 <button type="button" class="btn sm" id="btn-open-recordings" title="查看和回放本地保存的 Skydive 直播录像">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
                   <span>录像</span>
@@ -2396,6 +2460,33 @@
     </form>
   </dialog>
 
+  <!-- ===== Dialog: Bind Target Window ===== -->
+  <dialog id="target-dialog" class="wide-dialog" aria-labelledby="target-dialog-title">
+    <div class="card-head" style="margin-bottom:8px">
+      <div>
+        <h3 id="target-dialog-title">绑定操作窗口</h3>
+        <div class="mono" id="target-current-summary" style="margin-top:2px">当前模式：全屏桌面</div>
+      </div>
+      <div class="toolbar-row">
+        <button type="button" class="btn sm" id="btn-refresh-windows">刷新窗口</button>
+        <button type="button" class="btn sm danger" id="btn-unbind-target" disabled>切回全屏桌面</button>
+      </div>
+    </div>
+    <p class="dialog-desc" style="margin-bottom:10px">绑定单个 Win32 窗口后，WGC 后台采集、图色/OCR、直接键鼠控制和 Agent 会话都将自动作用于该窗口（支持遮挡状态操作，请勿最小化目标窗口）。</p>
+    <div class="target-controls-row">
+      <input type="search" id="target-window-search" placeholder="搜索窗口标题、类名或 PID…" aria-label="筛选窗口">
+      <select id="target-bind-mode" aria-label="绑定模式">
+        <option value="wgc_msg">wgc_msg（WGC + PostMessage）</option>
+        <option value="native_hook">native_hook（Phase 1 回退 WGC）</option>
+      </select>
+    </div>
+    <div id="target-mode-note" class="target-mode-note" hidden></div>
+    <div id="target-window-list" class="rec-list">点击「刷新窗口」加载可用窗口…</div>
+    <form method="dialog" class="dialog-actions">
+      <button type="submit" value="close" class="btn primary sm">关闭</button>
+    </form>
+  </dialog>
+
   <!-- ===== Dialog: Local Recordings ===== -->
   <dialog id="recordings-dialog" class="wide-dialog" aria-labelledby="recordings-dialog-title">
     <div class="card-head" style="margin-bottom:8px">
@@ -2455,6 +2546,8 @@
       extracting: false,
       recBaseDir: '',
       previewingRecName: null,
+      targetStatus: null,
+      windowsList: [],
     };
 
     // ===== Toast =====
@@ -3677,6 +3770,171 @@
       $('rec-player-wrap').hidden = true;
     });
 
+    // ===== Target Window Picker =====
+    function updateTargetModeNote() {
+      const noteEl = $('target-mode-note');
+      const selectedMode = $('target-bind-mode').value;
+      const serverNote = state.targetStatus?.note || '';
+      if (serverNote) {
+        noteEl.textContent = serverNote;
+        noteEl.hidden = false;
+      } else if (selectedMode === 'native_hook') {
+        noteEl.textContent = 'Phase 1 提示：选择 native_hook 将平滑回退至 wgc_msg（WGC + PostMessage）直到 Phase 2 IPC 接入。';
+        noteEl.hidden = false;
+      } else {
+        noteEl.textContent = '';
+        noteEl.hidden = true;
+      }
+    }
+
+    function renderTargetStatus(status) {
+      if (!status) return;
+      state.targetStatus = status;
+      const btn = $('btn-open-target');
+      const label = $('target-btn-label');
+      const summary = $('target-current-summary');
+      const unbindBtn = $('btn-unbind-target');
+      const modeSel = $('target-bind-mode');
+
+      if (status.bound && status.target) {
+        const t = status.target;
+        const hexHwnd = '0x' + Number(t.hwnd).toString(16).toUpperCase();
+        btn.classList.add('bound');
+        label.textContent = t.title || hexHwnd;
+        btn.title = `已绑定窗口：${t.title}\nHWND: ${hexHwnd} · PID: ${t.pid} · ${t.client_w}×${t.client_h}\n模式: ${status.mode}${status.note ? '\n' + status.note : ''}`;
+        summary.textContent = `已绑定：${t.title}（${hexHwnd} · ${t.client_w}×${t.client_h} · ${status.mode}）`;
+        unbindBtn.disabled = false;
+        if (status.mode === 'wgc_msg' || status.mode === 'native_hook') {
+          modeSel.value = status.mode;
+        }
+      } else {
+        btn.classList.remove('bound');
+        label.textContent = '全屏桌面';
+        btn.title = '当前模式：全屏桌面（点击选择并绑定单个后台窗口）';
+        summary.textContent = '当前模式：全屏桌面';
+        unbindBtn.disabled = true;
+      }
+      updateTargetModeNote();
+      if ($('target-dialog').open) {
+        renderWindowsList();
+      }
+    }
+
+    async function loadTargetStatus() {
+      try {
+        const res = await api('/api/target/status');
+        renderTargetStatus(res);
+      } catch (_) {}
+    }
+
+    async function bindTargetWindow(win) {
+      const mode = $('target-bind-mode').value || 'wgc_msg';
+      try {
+        const res = await api('/api/target/bind', {
+          method: 'POST',
+          body: JSON.stringify({ hwnd: win.hwnd, mode }),
+        });
+        renderTargetStatus(res);
+        showToast(`已绑定窗口：${win.title}`);
+      } catch (e) {
+        showToast('绑定窗口失败: ' + e.message);
+      }
+    }
+
+    function renderWindowsList() {
+      const listEl = $('target-window-list');
+      const kw = ($('target-window-search').value || '').trim().toLowerCase();
+      const boundHwnd = state.targetStatus?.bound ? state.targetStatus?.target?.hwnd : null;
+      const items = (state.windowsList || []).filter((w) => {
+        if (!kw) return true;
+        return (w.title || '').toLowerCase().includes(kw)
+          || (w.class_name || '').toLowerCase().includes(kw)
+          || String(w.pid || '').includes(kw);
+      });
+      listEl.replaceChildren();
+      if (!items.length) {
+        const empty = document.createElement('div');
+        empty.className = 'card-subtitle';
+        empty.style.padding = '20px 6px';
+        empty.style.textAlign = 'center';
+        empty.textContent = kw ? '没有匹配筛选条件的可见窗口' : '未检测到可绑定的可见窗口，请点击「刷新窗口」重试';
+        listEl.append(empty);
+        return;
+      }
+      for (const w of items) {
+        const isCurrent = boundHwnd !== null && w.hwnd === boundHwnd;
+        const row = document.createElement('div');
+        row.className = 'target-win-item' + (isCurrent ? ' active' : '');
+
+        const info = document.createElement('div');
+        info.className = 'rec-item-info';
+
+        const titleRow = document.createElement('div');
+        titleRow.className = 'rec-item-title';
+        const titleSpan = document.createElement('span');
+        titleSpan.textContent = w.title;
+        titleRow.append(titleSpan);
+        if (isCurrent) {
+          const b = document.createElement('span');
+          b.className = 'badge ok';
+          b.textContent = '已绑定';
+          titleRow.append(b);
+        }
+        if (w.is_minimized) {
+          const b = document.createElement('span');
+          b.className = 'badge warn';
+          b.textContent = '已最小化';
+          titleRow.append(b);
+        }
+
+        const meta = document.createElement('div');
+        meta.className = 'rec-item-meta';
+        const hexHwnd = '0x' + Number(w.hwnd).toString(16).toUpperCase();
+        meta.textContent = `${w.class_name || 'Unknown'} · PID ${w.pid} · ${w.client_w}×${w.client_h} · ${hexHwnd}`;
+
+        info.append(titleRow, meta);
+
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = isCurrent ? 'btn sm' : 'btn primary sm';
+        btn.textContent = isCurrent ? '重新绑定' : '绑定';
+        btn.addEventListener('click', () => bindTargetWindow(w));
+
+        row.append(info, btn);
+        listEl.append(row);
+      }
+    }
+
+    async function loadWindowsList() {
+      const listEl = $('target-window-list');
+      listEl.textContent = '正在枚举可见窗口…';
+      try {
+        const res = await api('/api/windows');
+        state.windowsList = res.windows || [];
+        renderWindowsList();
+      } catch (e) {
+        listEl.textContent = '获取窗口列表失败: ' + e.message;
+      }
+    }
+
+    $('btn-open-target').addEventListener('click', async () => {
+      $('target-dialog').showModal();
+      await loadTargetStatus();
+      await loadWindowsList();
+    });
+    $('btn-refresh-windows').addEventListener('click', loadWindowsList);
+    $('target-window-search').addEventListener('input', renderWindowsList);
+    $('target-bind-mode').addEventListener('change', updateTargetModeNote);
+    $('btn-unbind-target').addEventListener('click', async () => {
+      try {
+        const res = await api('/api/target/unbind', { method: 'POST', body: '{}' });
+        renderTargetStatus(res);
+        showToast('已切回全屏桌面模式');
+      } catch (e) {
+        showToast('解绑失败: ' + e.message);
+      }
+    });
+
     function applySettingsToForm(s) {
       if (!s) return;
       state.panelPort = s.panel_port || 17891;
@@ -3699,6 +3957,7 @@
         const data = await api('/api/overview');
         $('kpi-dir').textContent = data.data_dir || '—';
         renderLive(data.live);
+        if (data.target) renderTargetStatus(data.target);
         renderAccounts(data.accounts);
         if (updateForm) applySettingsToForm(data.settings);
       } catch (e) {
@@ -3916,6 +4175,7 @@
 
     // ===== Polling =====
     loadOverview(true);
+    loadTargetStatus();
     loadAgentHistory(true);
     loadExtractionModels(false);
 

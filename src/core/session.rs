@@ -287,32 +287,57 @@ pub async fn run_session(
         None
     };
 
-    // Optional target window lookup (for automated isolated-desktop tests)
-    let (target_hwnd, src_ox, src_oy, src_w, src_h) = if let Some(ref title) = cfg.window_title {
-        let wtitle = win32::wide(title);
-        let hwnd = unsafe { win32::FindWindowW(std::ptr::null(), wtitle.as_ptr()) };
-        if hwnd.is_null() {
-            let msg = format!("Target window not found: {}", title);
-            emit(UiEvent::Error(msg.clone()));
-            shared_state.set_live_status("Error", None, None);
-            summary.error = Some(msg);
-            return summary;
-        }
-        let mut r = win32::RECT::default();
-        unsafe {
-            win32::GetWindowRect(hwnd, &mut r);
-        }
-        let ww = (r.right - r.left).max(1);
-        let hh = (r.bottom - r.top).max(1);
-        logx::info(
-            "WIN",
-            &format!("Attached HWND {:p} '{}' ({}x{})", hwnd, title, ww, hh),
-        );
-        (Some(hwnd as usize), 0, 0, ww, hh)
-    } else {
-        let geo = capture::primary_monitor_geometry();
-        (None, geo.origin_x, geo.origin_y, geo.width, geo.height)
-    };
+    // Target window resolution: explicit CLI `--window-title` takes precedence, otherwise
+    // automatically use any window currently bound via `SharedAppState.target`.
+    let (target_hwnd, src_ox, src_oy, src_w, src_h, effective_window_title) =
+        if let Some(ref title) = cfg.window_title {
+            let wtitle = win32::wide(title);
+            let hwnd = unsafe { win32::FindWindowW(std::ptr::null(), wtitle.as_ptr()) };
+            if hwnd.is_null() {
+                let msg = format!("Target window not found: {}", title);
+                emit(UiEvent::Error(msg.clone()));
+                shared_state.set_live_status("Error", None, None);
+                summary.error = Some(msg);
+                return summary;
+            }
+            let mut cr = win32::RECT::default();
+            let (ww, hh) = if unsafe { win32::GetClientRect(hwnd, &mut cr) } != 0
+                && (cr.right - cr.left) > 0
+                && (cr.bottom - cr.top) > 0
+            {
+                ((cr.right - cr.left).max(1), (cr.bottom - cr.top).max(1))
+            } else {
+                let mut r = win32::RECT::default();
+                unsafe {
+                    win32::GetWindowRect(hwnd, &mut r);
+                }
+                ((r.right - r.left).max(1), (r.bottom - r.top).max(1))
+            };
+            logx::info(
+                "WIN",
+                &format!("Attached HWND {:p} '{}' ({}x{})", hwnd, title, ww, hh),
+            );
+            (Some(hwnd as usize), 0, 0, ww, hh, Some(title.clone()))
+        } else if let Some(bound) = shared_state.target.current() {
+            let ww = bound.client_w.max(1);
+            let hh = bound.client_h.max(1);
+            logx::info(
+                "WIN",
+                &format!(
+                    "Using bound target HWND 0x{:X} '{}' (client={}x{}, mode={}, effective={})",
+                    bound.hwnd,
+                    bound.title,
+                    ww,
+                    hh,
+                    bound.mode.as_str(),
+                    bound.mode.effective_mode().as_str()
+                ),
+            );
+            (Some(bound.hwnd), 0, 0, ww, hh, Some(bound.title))
+        } else {
+            let geo = capture::primary_monitor_geometry();
+            (None, geo.origin_x, geo.origin_y, geo.width, geo.height, None)
+        };
 
     // Optional full-lifecycle Recorder (saves video.h264, recording.mp4, video_frames.jsonl, audio.wav, events.jsonl, manifest.json)
     let recordings_base_dir = shared_state.recordings_base_dir(cfg.debug_dir.as_deref());
@@ -328,7 +353,7 @@ pub async fn run_session(
             screen_origin_y: src_oy,
             screen_width: src_w,
             screen_height: src_h,
-            window_title: cfg.window_title.clone(),
+            window_title: effective_window_title.clone(),
             enable_mic: cfg.enable_mic,
             account_label,
             session_id,
@@ -350,7 +375,7 @@ pub async fn run_session(
                         "fps": cfg.fps,
                         "frame_size": [cfg.width, cfg.height],
                         "screen_geometry": [src_ox, src_oy, src_w, src_h],
-                        "window_title": cfg.window_title,
+                        "window_title": effective_window_title,
                         "prompt": cfg.prompt,
                         "enable_mic": cfg.enable_mic,
                     }),
@@ -1215,7 +1240,7 @@ pub async fn run_session(
                                                 "fps": cfg.fps,
                                                 "frame_size": [cfg.width, cfg.height],
                                                 "screen_geometry": [src_ox, src_oy, src_w, src_h],
-                                                "window_title": cfg.window_title,
+                                                "window_title": effective_window_title,
                                                 "prompt": trimmed,
                                                 "enable_mic": cfg.enable_mic,
                                             }),

@@ -5,4 +5,5 @@ pub mod logx;
 pub mod proxy;
 pub mod recorder;
 pub mod session;
+pub mod target;
 pub mod vision;

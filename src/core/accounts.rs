@@ -9,6 +9,7 @@
 
 use crate::core::auth::{codex_auth_path, decode_jwt_claims, now_unix_secs, CodexAuth};
 use crate::core::logx;
+use crate::core::target::TargetManager;
 use crate::core::vision::{DirectInputController, OcrWorkerPool};
 use crate::media::capture::CapturedFrame;
 use crate::net::signaling;
@@ -270,6 +271,7 @@ pub struct SharedAppState {
     pub skill_dir: PathBuf,
     pub latest_frame: Arc<Mutex<Option<Arc<CapturedFrame>>>>,
     pub ocr_pool: Arc<OcrWorkerPool>,
+    pub target: Arc<TargetManager>,
     pub direct_input: Arc<DirectInputController>,
 }
 
@@ -299,7 +301,8 @@ impl SharedAppState {
             .join("skills");
         let _ = fs::create_dir_all(&skill_dir);
         let ocr_pool = Arc::new(OcrWorkerPool::new(store.data_dir()));
-        let direct_input = Arc::new(DirectInputController::new());
+        let target = Arc::new(TargetManager::new());
+        let direct_input = Arc::new(DirectInputController::new(target.clone()));
         Self {
             store: Mutex::new(store),
             live: Mutex::new(LiveSessionStatus {
@@ -316,6 +319,7 @@ impl SharedAppState {
             skill_dir,
             latest_frame: Arc::new(Mutex::new(None)),
             ocr_pool,
+            target,
             direct_input,
         }
     }
