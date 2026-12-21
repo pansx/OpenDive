@@ -1,0 +1,22 @@
+[package]
+name = "opendive-bg-ipc"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Lock-free shared-memory IPC protocol and safe DLL injector/controller for OpenDive background window hooks"
+
+[lib]
+name = "opendive_bg_ipc"
+crate-type = ["rlib"]
+
+[dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
