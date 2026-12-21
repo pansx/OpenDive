@@ -296,7 +296,19 @@ impl AppState {
             steer_tx,
         });
         self.ui_rx = Some(ui_rx);
-        self.phase = UiPhase::Connecting("Connecting to Skydive…".to_string());
+        let connecting_label = if let Some(bound) = self.shared.target.current() {
+            logx::info(
+                "UI",
+                &format!(
+                    "Launching session targeting bound window '{}' (HWND 0x{:X}, {}x{})",
+                    bound.title, bound.hwnd, bound.client_w, bound.client_h
+                ),
+            );
+            format!("Connecting [{}]…", bound.title)
+        } else {
+            "Connecting to Skydive…".to_string()
+        };
+        self.phase = UiPhase::Connecting(connecting_label);
         self.dirty = true;
 
         let shared = self.shared.clone();

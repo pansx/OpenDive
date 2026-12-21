@@ -73,6 +73,15 @@ impl CommandExecutor {
         }
     }
 
+    /// Switch the target HWND (releasing any currently held inputs if the target changes).
+    pub fn set_target_hwnd(&mut self, next: Option<win32::HWND>) {
+        if self.target_hwnd != next {
+            self.release_all();
+            self.target_hwnd = next;
+            self.focused_hwnd = next;
+        }
+    }
+
     /// Convert frame coordinate (`0..frame_w`) to OS screen coordinate.
     pub fn frame_to_screen(&self, fx: i32, fy: i32) -> (i32, i32) {
         let cx = fx.clamp(0, self.frame_w - 1);
@@ -91,6 +100,24 @@ impl CommandExecutor {
                 self.screen_origin_y + self.screen_h - 1,
             ),
         )
+    }
+
+    /// Convert logical frame coordinates `(fx, fy)` (`0..frame_w, 0..frame_h`) to window client
+    /// coordinates `(cx, cy)` (`0..client_w, 0..client_h`) via `GetClientRect`.
+    pub fn frame_to_client(&self, hwnd: win32::HWND, fx: i32, fy: i32) -> (i32, i32) {
+        let mut r = win32::RECT::default();
+        let (cw, ch) = if unsafe { win32::GetClientRect(hwnd, &mut r) } != 0 {
+            let w = r.right - r.left;
+            let h = r.bottom - r.top;
+            if w > 0 && h > 0 {
+                (w, h)
+            } else {
+                (self.screen_w, self.screen_h)
+            }
+        } else {
+            (self.screen_w, self.screen_h)
+        };
+        scale_frame_to_client(fx, fy, self.frame_w, self.frame_h, cw, ch)
     }
 
     pub fn execute(&mut self, cmd: &Value) -> ExecOutcome {
@@ -520,10 +547,12 @@ impl CommandExecutor {
         }
 
         if let Some(hwnd) = self.target_hwnd {
-            let (ch, lx, ly) = hit_child(hwnd, nx, ny);
-            let lp = (((ly & 0xFFFF) << 16) | (lx & 0xFFFF)) as win32::LPARAM;
+            let (cx, cy) = self.frame_to_client(hwnd, nx, ny);
+            let (ch, lx, ly) = hit_child(hwnd, cx, cy);
+            let lp = pack_point_lparam(lx, ly);
+            let wp = held_buttons_mk_mask(&self.held_buttons);
             unsafe {
-                win32::PostMessageW(ch, win32::WM_MOUSEMOVE, 0, lp);
+                win32::PostMessageW(ch, win32::WM_MOUSEMOVE, wp, lp);
             }
         } else {
             let (sx, sy) = self.frame_to_screen(nx, ny);
@@ -600,18 +629,24 @@ impl CommandExecutor {
 
     fn do_scroll(&self, dx: i32, dy: i32) {
         if let Some(hwnd) = self.target_hwnd {
-            let (ch, lx, ly) = hit_child(hwnd, self.cur_x, self.cur_y);
-            let lp = (((ly & 0xFFFF) << 16) | (lx & 0xFFFF)) as win32::LPARAM;
+            let (cx, cy) = self.frame_to_client(hwnd, self.cur_x, self.cur_y);
+            let (ch, lx, ly) = hit_child(hwnd, cx, cy);
+            let mut screen_pt = win32::POINT { x: lx, y: ly };
+            unsafe {
+                win32::ClientToScreen(ch, &mut screen_pt);
+            }
+            let lp = pack_point_lparam(screen_pt.x, screen_pt.y);
+            let mk = held_buttons_mk_mask(&self.held_buttons) & 0xFFFF;
             if dy != 0 {
-                let wp = (((dy as i16 as u16) as usize) << 16) as win32::WPARAM;
+                let wp = ((((dy as i16 as u16) as usize) << 16) | mk) as win32::WPARAM;
                 unsafe {
-                    win32::PostMessageW(ch, 0x020A, wp, lp); // WM_MOUSEWHEEL
+                    win32::PostMessageW(ch, win32::WM_MOUSEWHEEL, wp, lp);
                 }
             }
             if dx != 0 {
-                let wp = (((dx as i16 as u16) as usize) << 16) as win32::WPARAM;
+                let wp = ((((dx as i16 as u16) as usize) << 16) | mk) as win32::WPARAM;
                 unsafe {
-                    win32::PostMessageW(ch, 0x020E, wp, lp); // WM_MOUSEHWHEEL
+                    win32::PostMessageW(ch, win32::WM_MOUSEHWHEEL, wp, lp);
                 }
             }
             return;
@@ -655,18 +690,20 @@ impl CommandExecutor {
             return;
         }
         if let Some(hwnd) = self.target_hwnd {
-            let (ch, lx, ly) = hit_child(hwnd, self.cur_x, self.cur_y);
+            let (cx, cy) = self.frame_to_client(hwnd, self.cur_x, self.cur_y);
+            let (ch, lx, ly) = hit_child(hwnd, cx, cy);
             if down {
                 self.focused_hwnd = Some(ch);
             }
-            let lp = (((ly & 0xFFFF) << 16) | (lx & 0xFFFF)) as win32::LPARAM;
+            let lp = pack_point_lparam(lx, ly);
+            let base_mk = held_buttons_mk_mask(&self.held_buttons);
             let (msg, wp) = match (button, down) {
-                ("right", true) => (win32::WM_RBUTTONDOWN, 2usize),
-                ("right", false) => (win32::WM_RBUTTONUP, 0usize),
-                ("middle", true) => (0x0207, 16usize),
-                ("middle", false) => (0x0208, 0usize),
-                (_, true) => (win32::WM_LBUTTONDOWN, 1usize),
-                (_, false) => (win32::WM_LBUTTONUP, 0usize),
+                ("right", true) => (win32::WM_RBUTTONDOWN, base_mk | win32::MK_RBUTTON),
+                ("right", false) => (win32::WM_RBUTTONUP, base_mk & !win32::MK_RBUTTON),
+                ("middle", true) => (win32::WM_MBUTTONDOWN, base_mk | win32::MK_MBUTTON),
+                ("middle", false) => (win32::WM_MBUTTONUP, base_mk & !win32::MK_MBUTTON),
+                (_, true) => (win32::WM_LBUTTONDOWN, base_mk | win32::MK_LBUTTON),
+                (_, false) => (win32::WM_LBUTTONUP, base_mk & !win32::MK_LBUTTON),
             };
             unsafe {
                 win32::PostMessageW(ch, msg, wp, lp);
@@ -787,8 +824,10 @@ impl CommandExecutor {
             } else {
                 win32::WM_KEYDOWN
             };
+            let scan = unsafe { win32::MapVirtualKeyW(vk as u32, win32::MAPVK_VK_TO_VSC) };
+            let lp = build_key_lparam(scan, is_extended_vk(vk), key_up);
             unsafe {
-                win32::PostMessageW(dst, msg, vk as usize, 0);
+                win32::PostMessageW(dst, msg, vk as usize, lp);
             }
             return;
         }
@@ -820,6 +859,66 @@ impl Drop for CommandExecutor {
     fn drop(&mut self) {
         self.release_all();
     }
+}
+
+/// Pure helper scaling logical frame coordinates `(fx, fy)` (`0..frame_w, 0..frame_h`)
+/// to client coordinates `(cx, cy)` (`0..client_w, 0..client_h`).
+pub fn scale_frame_to_client(
+    fx: i32,
+    fy: i32,
+    frame_w: i32,
+    frame_h: i32,
+    client_w: i32,
+    client_h: i32,
+) -> (i32, i32) {
+    let fw = frame_w.max(1);
+    let fh = frame_h.max(1);
+    let cw = client_w.max(1);
+    let ch = client_h.max(1);
+    let clamped_x = fx.clamp(0, fw - 1);
+    let clamped_y = fy.clamp(0, fh - 1);
+    let cx = ((clamped_x as f64 / fw as f64) * cw as f64).round() as i32;
+    let cy = ((clamped_y as f64 / fh as f64) * ch as f64).round() as i32;
+    (cx.clamp(0, cw - 1), cy.clamp(0, ch - 1))
+}
+
+/// Build the Win32 `MK_*` button state bitmask from currently held button names.
+pub fn held_buttons_mk_mask(held_buttons: &HashSet<String>) -> win32::WPARAM {
+    let mut mask: win32::WPARAM = 0;
+    if held_buttons.contains("left") {
+        mask |= win32::MK_LBUTTON;
+    }
+    if held_buttons.contains("right") {
+        mask |= win32::MK_RBUTTON;
+    }
+    if held_buttons.contains("middle") {
+        mask |= win32::MK_MBUTTON;
+    }
+    mask
+}
+
+/// Pack signed 16-bit `(x, y)` coordinates into Win32 `LPARAM` (`MAKELPARAM`).
+pub fn pack_point_lparam(x: i32, y: i32) -> win32::LPARAM {
+    let lo = (x as i16 as u16) as u32;
+    let hi = (y as i16 as u16) as u32;
+    (((hi << 16) | lo) as usize) as win32::LPARAM
+}
+
+/// Build Win32 `WM_KEYDOWN` / `WM_KEYUP` `lParam`:
+/// - bits 0..15: repeat count = 1
+/// - bits 16..23: hardware scan code (`scan_code & 0xFF`)
+/// - bit 24: extended key flag (`is_extended_vk`)
+/// - bits 30 & 31: previous key state & transition state (set on key up)
+pub fn build_key_lparam(scan_code: u32, extended: bool, key_up: bool) -> win32::LPARAM {
+    let mut lp: u32 = 1;
+    lp |= (scan_code & 0xFF) << 16;
+    if extended {
+        lp |= 1 << 24;
+    }
+    if key_up {
+        lp |= (1 << 30) | (1 << 31);
+    }
+    (lp as usize) as win32::LPARAM
 }
 
 #[cfg(test)]
@@ -893,5 +992,59 @@ mod tests {
         let out_canvas = ex.execute(&json!({ "type": "canvas.list" }));
         assert_eq!(out_canvas.status, "succeeded");
         assert_eq!(out_canvas.output, Some(json!({ "canvases": [] })));
+    }
+
+    #[test]
+    fn test_frame_to_client_scaling() {
+        // 1280x720 logical frame -> 1920x1080 client area
+        assert_eq!(scale_frame_to_client(0, 0, 1280, 720, 1920, 1080), (0, 0));
+        assert_eq!(
+            scale_frame_to_client(640, 360, 1280, 720, 1920, 1080),
+            (960, 540)
+        );
+        assert_eq!(
+            scale_frame_to_client(1280, 720, 1280, 720, 1920, 1080),
+            (1919, 1079)
+        );
+        // 1280x720 -> smaller 800x600 window client area
+        assert_eq!(
+            scale_frame_to_client(640, 360, 1280, 720, 800, 600),
+            (400, 300)
+        );
+        // Negative inputs clamp to 0
+        assert_eq!(scale_frame_to_client(-20, -10, 1280, 720, 800, 600), (0, 0));
+    }
+
+    #[test]
+    fn test_held_buttons_mk_mask() {
+        let mut set = HashSet::new();
+        assert_eq!(held_buttons_mk_mask(&set), 0);
+
+        set.insert("left".to_string());
+        assert_eq!(held_buttons_mk_mask(&set), win32::MK_LBUTTON);
+
+        set.insert("right".to_string());
+        assert_eq!(
+            held_buttons_mk_mask(&set),
+            win32::MK_LBUTTON | win32::MK_RBUTTON
+        );
+
+        set.insert("middle".to_string());
+        assert_eq!(
+            held_buttons_mk_mask(&set),
+            win32::MK_LBUTTON | win32::MK_RBUTTON | win32::MK_MBUTTON
+        );
+    }
+
+    #[test]
+    fn test_build_key_lparam() {
+        // Key down, non-extended, scan = 0x1E ('A') -> repeat=1 | (0x1E << 16)
+        assert_eq!(build_key_lparam(0x1E, false, false), 0x001E_0001);
+        // Key up, non-extended, scan = 0x1E -> bits 30 and 31 set
+        assert_eq!(build_key_lparam(0x1E, false, true), 0xC01E_0001);
+        // Key down, extended (e.g. Right Arrow, scan = 0x4D) -> bit 24 set
+        assert_eq!(build_key_lparam(0x4D, true, false), 0x014D_0001);
+        // Key up, extended -> bits 24, 30, 31 set
+        assert_eq!(build_key_lparam(0x4D, true, true), 0xC14D_0001);
     }
 }

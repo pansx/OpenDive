@@ -98,13 +98,40 @@ Content-Type: application/json
 | `POST /api/recordings/<name>/reveal` | 在 Windows 资源管理器中定位高亮该录像 |
 | `GET /api/logs` | 读取最近 120 行脱敏运行日志 |
 
+### 2.4 后台目标窗口枚举与绑定（Window Target API）
+
+OpenDive 支持将视频推流（WGC 后台采集 + `PrintWindow` 自动回退）、图色 / PaddleOCR 视觉取帧、直接键鼠控制（`PostMessageW` 客户区缩放/滚轮/扫描码）以及 Skydive Agent 会话绑定到单个后台 Win32 窗口（支持窗口被其他窗口遮挡，但目标窗口不可最小化）。
+
+| 方法与路径 | 用途 |
+| --- | --- |
+| `GET /api/windows` | 枚举当前可见、非空标题、非零客户区的顶层窗口（自动过滤 OpenDive 自身悬浮窗），返回 `{ "windows": [...] }` |
+| `GET /api/target/status` | 查询当前绑定目标与模式 `{ "bound": bool, "mode": "desktop"\|"wgc_msg"\|"native_hook", "effective_mode": ..., "note": ..., "target": ... }` |
+| `POST /api/target/bind` | 绑定目标窗口：`{"hwnd": 12345, "mode": "wgc_msg"}`（可省略 `hwnd` 改传 `"title"` 子串匹配；省略 `mode` 默认 `"wgc_msg"`；Phase 1 中 `"native_hook"` 会自动平滑回退至 `"wgc_msg"` 并在 `note` 中说明） |
+| `POST /api/target/unbind` | 解绑窗口并切回全屏桌面模式，返回 `{ "bound": false, "mode": "desktop", "target": null }` |
+
+示例：
+```bash
+# 列出可用窗口
+curl --noproxy '*' -s http://127.0.0.1:17891/api/windows
+
+# 按 HWND 绑定（也可传 {"title": "Notepad", "mode": "wgc_msg"}）
+curl --noproxy '*' -s -X POST http://127.0.0.1:17891/api/target/bind \
+  -H 'Content-Type: application/json' \
+  -d '{"hwnd": 123456, "mode": "wgc_msg"}'
+
+# 查询当前绑定状态 / 解绑切回桌面
+curl --noproxy '*' -s http://127.0.0.1:17891/api/target/status
+curl --noproxy '*' -s -X POST http://127.0.0.1:17891/api/target/unbind -H 'Content-Type: application/json' -d '{}'
+```
+
 ---
 
 ## 3. 图色与 PaddleOCR 接口（Vision API）
 
 所有图色接口均采用 **智能取帧策略**：
-- **若当前正在直播/录像**（且未传 `fresh: true`、`coord_space` 为默认 `"frame"`）：直接零拷贝取直播流最新一帧（**不含**黄色模拟准星，颜色 100% 真实，`source: "live_stream"`，延迟 `< 1 ms`）；
-- **若当前未在录像/直播**（或传 `fresh: true` / `coord_space: "screen"`）：自动执行 Win32 GDI 桌面实时截图（`source: "screenshot"`）。
+- **若当前正在直播/录像**（且未传 `fresh: true`、`coord_space` 为默认 `"frame"`，且与当前绑定目标一致）：直接零拷贝取直播流最新一帧（**不含**黄色模拟准星，颜色 100% 真实，`source: "live_stream"`，延迟 `< 1 ms`）；
+- **若已绑定后台窗口**（且 `coord_space != "screen"`）：自动通过 Windows Graphics Capture (WGC) 抓取该后台窗口当前帧（`source: "window_wgc"`），不可用时自动回退至 `PrintWindow(PW_RENDERFULLCONTENT)`（`source: "window_printwindow"`）；
+- **若当前未在录像/直播且未绑定窗口**（或传 `fresh: true` / `coord_space: "screen"`）：自动执行 Win32 GDI 桌面实时截图（`source: "screenshot"`）。
 
 ### 3.1 获取当前帧图像
 
@@ -286,9 +313,13 @@ POST /api/input/exec
 | | `vision.pixel` | 单点或批量取像素 RGB / HEX / HSV |
 | | `vision.find_color` | 区域找色，返回 `matched` / `count` / `ratio` / `center` / `bbox` |
 | | `vision.ocr` | 常驻 PaddleOCR 文字识别，支持 `roi` / `lang` / `contains` / `min_score` |
-| 键鼠触发 | `input.exec` | 执行单条或批量键鼠指令（全量指令支持） |
+| 键鼠触发 | `input.exec` | 执行单条或批量键鼠指令（全量指令支持；已绑定窗口且 `coord_space != "screen"` 时自动定向至该窗口） |
 | | `input.release` | 一键释放全部按住键鼠 |
-| | `input.state` | 查询当前光标、分辨率与按住状态 |
+| | `input.state` | 查询当前光标、分辨率、绑定目标与按住状态 |
+| 后台目标 | `windows.list` | 枚举当前可见顶层窗口列表 |
+| | `target.status` | 查询当前绑定目标窗口及模式 |
+| | `target.bind` | 绑定目标窗口（`hwnd` 或 `title` 子串 + 可选 `mode`） |
+| | `target.unbind` | 解绑并切回全屏桌面模式 |
 | Agent 监督 | `agent.history` | 拉取历史消息（支持 `since_id` 增量与 `conversation_id` 过滤） |
 | | `agent.message` | 下发指令或实时插话纠偏（支持 `skills`, `record`） |
 | | `agent.stop` | 停止当前实时会话 |

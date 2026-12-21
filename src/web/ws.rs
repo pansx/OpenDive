@@ -372,6 +372,14 @@ async fn dispatch_ws_op(
         "input.state" => super::exec_input_state(state)
             .await
             .map_err(|(_, e)| e),
+        "windows.list" => super::exec_windows_list()
+            .await
+            .map_err(|(_, e)| e),
+        "target.status" => Ok(super::exec_target_status(state)),
+        "target.bind" => super::exec_target_bind(state, params)
+            .await
+            .map_err(|(_, e)| e),
+        "target.unbind" => Ok(super::exec_target_unbind(state)),
         "agent.history" => {
             let live = state.live.lock().unwrap().clone();
             let current = state
@@ -465,10 +473,12 @@ async fn dispatch_ws_op(
         "overview" => {
             let store = state.store.lock().unwrap();
             let live = state.live.lock().unwrap().clone();
+            let target_status = state.target.status_json();
             Ok(json!({
                 "panel_url": state.panel_url(),
                 "data_dir": store.data_dir().to_string_lossy(),
                 "live": live,
+                "target": target_status,
                 "settings": store.settings(),
                 "accounts": store.list_public(),
             }))

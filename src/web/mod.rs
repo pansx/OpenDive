@@ -6,6 +6,7 @@ mod ws;
 
 use crate::core::accounts::{check_wham_usage, refresh_oauth_token, AppSettings, SharedAppState};
 use crate::core::logx;
+use crate::core::target::{self, TargetBindMode};
 use crate::core::vision::{self, Point, Roi};
 use crate::media::capture::encode_bgr24_png_bytes;
 use serde::Deserialize;
@@ -456,6 +457,27 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedAppState>) ->
             Ok(v) => write_json(&mut stream, 200, &v).await,
             Err((code, msg)) => write_json(&mut stream, code, &json!({ "error": msg })).await,
         },
+        ("GET", "/api/windows") => match exec_windows_list().await {
+            Ok(v) => write_json(&mut stream, 200, &v).await,
+            Err((code, msg)) => write_json(&mut stream, code, &json!({ "error": msg })).await,
+        },
+        ("GET", "/api/target/status") => {
+            let v = exec_target_status(&state);
+            write_json(&mut stream, 200, &v).await;
+        }
+        ("POST", "/api/target/bind") => match serde_json::from_slice::<Value>(&req.body) {
+            Ok(params) => match exec_target_bind(&state, &params).await {
+                Ok(v) => write_json(&mut stream, 200, &v).await,
+                Err((code, msg)) => write_json(&mut stream, code, &json!({ "error": msg })).await,
+            },
+            Err(e) => {
+                write_json(&mut stream, 400, &json!({ "error": format!("Invalid JSON: {}", e) })).await
+            }
+        },
+        ("POST", "/api/target/unbind") => {
+            let v = exec_target_unbind(&state);
+            write_json(&mut stream, 200, &v).await;
+        }
         ("GET", "/api/recordings") => {
             let payload = list_local_recordings(&state);
             write_json(&mut stream, 200, &payload).await;
@@ -542,10 +564,12 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedAppState>) ->
                 let store = state.store.lock().unwrap();
                 let live = state.live.lock().unwrap().clone();
                 let panel_url = state.panel_url();
+                let target_status = state.target.status_json();
                 json!({
                     "panel_url": panel_url,
                     "data_dir": store.data_dir().to_string_lossy(),
                     "live": live,
+                    "target": target_status,
                     "settings": store.settings(),
                     "accounts": store.list_public(),
                 })
@@ -869,6 +893,7 @@ async fn exec_vision_frame_png_bytes(
     params: &Value,
 ) -> Result<Vec<u8>, (u16, String)> {
     let latest = state.latest_frame.clone();
+    let bound_hwnd = state.target.current().map(|b| b.hwnd);
     let fresh = params.get("fresh").and_then(Value::as_bool).unwrap_or(false);
     let coord_space = params
         .get("coord_space")
@@ -886,7 +911,7 @@ async fn exec_vision_frame_png_bytes(
         .map(str::to_string);
 
     tokio::task::spawn_blocking(move || {
-        let frame = vision::acquire_frame(&latest, fresh, &coord_space, req_w, req_h)
+        let frame = vision::acquire_frame(&latest, bound_hwnd, fresh, &coord_space, req_w, req_h)
             .map_err(|e| (500u16, e))?;
         let png = if let Some(r) = roi {
             let (cropped, rect, stride) =
@@ -920,6 +945,7 @@ pub(super) async fn exec_vision_frame(
     params: &Value,
 ) -> Result<Value, (u16, String)> {
     let latest = state.latest_frame.clone();
+    let bound_hwnd = state.target.current().map(|b| b.hwnd);
     let recording = state.live.lock().map(|g| g.recording).unwrap_or(false);
     let fresh = params.get("fresh").and_then(Value::as_bool).unwrap_or(false);
     let coord_space = params
@@ -942,7 +968,7 @@ pub(super) async fn exec_vision_frame(
         .map(str::to_string);
 
     tokio::task::spawn_blocking(move || {
-        let frame = vision::acquire_frame(&latest, fresh, &coord_space, req_w, req_h)
+        let frame = vision::acquire_frame(&latest, bound_hwnd, fresh, &coord_space, req_w, req_h)
             .map_err(|e| (500u16, e))?;
         let (out_w, out_h, used_roi, png) = if let Some(r) = roi {
             let (cropped, rect, stride) =
@@ -1037,6 +1063,7 @@ pub(super) async fn exec_vision_pixel(
     }
 
     let latest = state.latest_frame.clone();
+    let bound_hwnd = state.target.current().map(|b| b.hwnd);
     let fresh = params.get("fresh").and_then(Value::as_bool).unwrap_or(false);
     let coord_space = params
         .get("coord_space")
@@ -1045,7 +1072,7 @@ pub(super) async fn exec_vision_pixel(
         .to_string();
 
     tokio::task::spawn_blocking(move || {
-        let frame = vision::acquire_frame(&latest, fresh, &coord_space, None, None)
+        let frame = vision::acquire_frame(&latest, bound_hwnd, fresh, &coord_space, None, None)
             .map_err(|e| (500u16, e))?;
         let sampled = vision::sample_pixels(&frame, &points);
         let first = sampled.first().cloned();
@@ -1107,9 +1134,10 @@ pub(super) async fn exec_vision_find_color(
         .unwrap_or("frame")
         .to_string();
     let latest = state.latest_frame.clone();
+    let bound_hwnd = state.target.current().map(|b| b.hwnd);
 
     tokio::task::spawn_blocking(move || {
-        let frame = vision::acquire_frame(&latest, fresh, &coord_space, None, None)
+        let frame = vision::acquire_frame(&latest, bound_hwnd, fresh, &coord_space, None, None)
             .map_err(|e| (500u16, e))?;
         let mut res = vision::find_color_in_frame(&frame, target, tolerance, roi, step, limit);
         if let Some(obj) = res.as_object_mut() {
@@ -1129,6 +1157,7 @@ pub(super) async fn exec_vision_ocr(
     params: &Value,
 ) -> Result<Value, (u16, String)> {
     let latest = state.latest_frame.clone();
+    let bound_hwnd = state.target.current().map(|b| b.hwnd);
     let ocr_pool = state.ocr_pool.clone();
     let fresh = params.get("fresh").and_then(Value::as_bool).unwrap_or(false);
     let coord_space = params
@@ -1157,7 +1186,7 @@ pub(super) async fn exec_vision_ocr(
         .map(str::to_string);
 
     tokio::task::spawn_blocking(move || {
-        let frame = vision::acquire_frame(&latest, fresh, &coord_space, None, None)
+        let frame = vision::acquire_frame(&latest, bound_hwnd, fresh, &coord_space, None, None)
             .map_err(|e| (500u16, e))?;
         let (bgr, rect, stride) = if let Some(r) = roi {
             vision::crop_bgr24(&frame, Some(r)).map_err(|e| (400u16, e))?
@@ -1253,6 +1282,94 @@ pub(super) async fn exec_input_state(state: &Arc<SharedAppState>) -> Result<Valu
     tokio::task::spawn_blocking(move || ctrl.state().map_err(|e| (500u16, e)))
         .await
         .map_err(|e| (500u16, format!("Input state task failed: {}", e)))?
+}
+
+pub(super) async fn exec_windows_list() -> Result<Value, (u16, String)> {
+    let windows = tokio::task::spawn_blocking(target::list_top_level_windows)
+        .await
+        .map_err(|e| (500u16, format!("Window enumeration failed: {}", e)))?;
+    Ok(json!({ "windows": windows }))
+}
+
+pub(super) fn exec_target_status(state: &Arc<SharedAppState>) -> Value {
+    state.target.status_json()
+}
+
+fn parse_hwnd_value(v: &Value) -> Option<usize> {
+    if let Some(n) = v.as_u64() {
+        return Some(n as usize);
+    }
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if let Some(hex) = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+        {
+            return usize::from_str_radix(hex, 16).ok();
+        }
+        return trimmed.parse::<usize>().ok();
+    }
+    None
+}
+
+pub(super) async fn exec_target_bind(
+    state: &Arc<SharedAppState>,
+    params: &Value,
+) -> Result<Value, (u16, String)> {
+    let mode = match params.get("mode").and_then(Value::as_str) {
+        Some(raw) => TargetBindMode::from_str_opt(raw).ok_or_else(|| {
+            (
+                400u16,
+                format!("Invalid mode '{}'; expected 'desktop', 'wgc_msg', or 'native_hook'", raw),
+            )
+        })?,
+        None => TargetBindMode::WgcMsg,
+    };
+
+    if mode == TargetBindMode::Desktop {
+        return Ok(exec_target_unbind(state));
+    }
+
+    let hwnd_opt = params.get("hwnd").and_then(parse_hwnd_value);
+    let title_opt = params
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if hwnd_opt.is_none() && title_opt.is_none() {
+        return Err((
+            400u16,
+            "Provide `hwnd` (integer or hex string) or `title` substring to bind".to_string(),
+        ));
+    }
+
+    let target_mgr = state.target.clone();
+    let latest_frame = state.latest_frame.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Some(hwnd) = hwnd_opt {
+            target_mgr.bind(hwnd, mode).map_err(|e| (400u16, e))?;
+        } else if let Some(title) = title_opt {
+            target_mgr
+                .bind_by_title(&title, mode)
+                .map_err(|e| (404u16, e))?;
+        }
+        if let Ok(mut g) = latest_frame.lock() {
+            *g = None;
+        }
+        Ok(target_mgr.status_json())
+    })
+    .await
+    .map_err(|e| (500u16, format!("Target bind task failed: {}", e)))?
+}
+
+pub(super) fn exec_target_unbind(state: &Arc<SharedAppState>) -> Value {
+    state.target.unbind();
+    if let Ok(mut g) = state.latest_frame.lock() {
+        *g = None;
+    }
+    state.target.status_json()
 }
 
 fn reveal_in_explorer(path: &std::path::Path, select_file: bool) -> Result<(), String> {

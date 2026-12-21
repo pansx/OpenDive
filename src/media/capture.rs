@@ -2,6 +2,7 @@
 
 use crate::core::logx;
 use crate::core::recorder::LiveRecorder;
+use crate::media::wgc::WgcWindowCapturer;
 use crate::net::rtc::RtcPeer;
 use crate::platform::win32;
 use std::io::{Read, Write};
@@ -63,6 +64,7 @@ pub struct CapturedFrame {
     pub screen_h: i32,
     pub captured_at_ms: u128,
     pub source: &'static str,
+    pub target_hwnd: Option<usize>,
 }
 
 impl CapturedFrame {
@@ -106,6 +108,106 @@ pub fn capture_desktop_frame(width: i32, height: i32) -> Result<CapturedFrame, S
         screen_h: geo.height,
         captured_at_ms,
         source: "screenshot",
+        target_hwnd: None,
+    })
+}
+
+/// Capture a single clean frame from a specific Win32 window (no synthetic yellow crosshair).
+/// Prefers Windows Graphics Capture (WGC) for occluded background windows and falls back to
+/// `PrintWindow(PW_RENDERFULLCONTENT)` if WGC is unsupported or fails.
+pub fn capture_window_frame(
+    hwnd: win32::HWND,
+    width: i32,
+    height: i32,
+) -> Result<CapturedFrame, String> {
+    if hwnd.is_null() || unsafe { win32::IsWindow(hwnd) } == 0 {
+        return Err("Target window is invalid or closed".to_string());
+    }
+    if unsafe { win32::IsIconic(hwnd) } != 0 {
+        return Err("Target window is minimized; restore it before capturing".to_string());
+    }
+    let mut client_rect = win32::RECT::default();
+    let (client_w, client_h) = if unsafe { win32::GetClientRect(hwnd, &mut client_rect) } != 0 {
+        (
+            (client_rect.right - client_rect.left).max(0),
+            (client_rect.bottom - client_rect.top).max(0),
+        )
+    } else {
+        (0, 0)
+    };
+    let mut win_rect = win32::RECT::default();
+    let (win_w, win_h) = if unsafe { win32::GetWindowRect(hwnd, &mut win_rect) } != 0 {
+        (
+            (win_rect.right - win_rect.left).max(0),
+            (win_rect.bottom - win_rect.top).max(0),
+        )
+    } else {
+        (0, 0)
+    };
+    let base_w = if client_w > 0 { client_w } else { win_w };
+    let base_h = if client_h > 0 { client_h } else { win_h };
+    if base_w <= 0 || base_h <= 0 {
+        return Err("Target window has zero-size capture area".to_string());
+    }
+    let dst_w = if width > 0 { width } else { base_w };
+    let dst_h = if height > 0 { height } else { base_h };
+    let hwnd_usize = hwnd as usize;
+
+    match WgcWindowCapturer::new(hwnd, dst_w, dst_h).and_then(|mut wgc| {
+        let stride = wgc.stride();
+        let bgr = wgc.grab_bgr24()?.to_vec();
+        Ok((bgr, stride))
+    }) {
+        Ok((bgr, stride)) => {
+            let captured_at_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            return Ok(CapturedFrame {
+                bgr,
+                width: dst_w,
+                height: dst_h,
+                stride,
+                screen_origin_x: 0,
+                screen_origin_y: 0,
+                screen_w: base_w,
+                screen_h: base_h,
+                captured_at_ms,
+                source: "window_wgc",
+                target_hwnd: Some(hwnd_usize),
+            });
+        }
+        Err(e) => {
+            logx::warn(
+                "VIDEO",
+                &format!(
+                    "WGC single-frame capture failed for HWND {:p} ({}); falling back to PrintWindow",
+                    hwnd, e
+                ),
+            );
+        }
+    }
+
+    let pw_src_w = if win_w > 0 { win_w } else { base_w };
+    let pw_src_h = if win_h > 0 { win_h } else { base_h };
+    let mut cap = Capturer::new(0, 0, pw_src_w, pw_src_h, dst_w, dst_h, Some(hwnd))?;
+    let bgr = cap.grab_bgr24_raw(false, None)?.to_vec();
+    let captured_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    Ok(CapturedFrame {
+        bgr,
+        width: dst_w,
+        height: dst_h,
+        stride: cap.stride,
+        screen_origin_x: 0,
+        screen_origin_y: 0,
+        screen_w: base_w,
+        screen_h: base_h,
+        captured_at_ms,
+        source: "window_printwindow",
+        target_hwnd: Some(hwnd_usize),
     })
 }
 
@@ -286,40 +388,65 @@ impl Capturer {
     }
 
     fn draw_cursor_crosshair(&mut self, cursor_override: Option<(i32, i32)>) {
-        unsafe {
-            // Draw crisp yellow cursor crosshair so model sees exact pointer feedback
-            let (cx, cy) = if let Some((ox, oy)) = cursor_override {
-                (ox, oy)
+        draw_cursor_crosshair_bgr24(
+            &mut self.buf,
+            self.dst_w,
+            self.dst_h,
+            self.stride,
+            self.src_origin_x,
+            self.src_origin_y,
+            self.src_w,
+            self.src_h,
+            cursor_override,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_cursor_crosshair_bgr24(
+    buf: &mut [u8],
+    dst_w: i32,
+    dst_h: i32,
+    stride: usize,
+    src_origin_x: i32,
+    src_origin_y: i32,
+    src_w: i32,
+    src_h: i32,
+    cursor_override: Option<(i32, i32)>,
+) {
+    unsafe {
+        // Draw crisp yellow cursor crosshair so model sees exact pointer feedback
+        let (cx, cy) = if let Some((ox, oy)) = cursor_override {
+            (ox, oy)
+        } else {
+            let mut pt = win32::POINT::default();
+            if win32::GetCursorPos(&mut pt) != 0 {
+                let fx = (((pt.x - src_origin_x) as f64 / src_w.max(1) as f64) * dst_w as f64)
+                    .round() as i32;
+                let fy = (((pt.y - src_origin_y) as f64 / src_h.max(1) as f64) * dst_h as f64)
+                    .round() as i32;
+                (fx, fy)
             } else {
-                let mut pt = win32::POINT::default();
-                if win32::GetCursorPos(&mut pt) != 0 {
-                    let fx = (((pt.x - self.src_origin_x) as f64 / self.src_w.max(1) as f64)
-                        * self.dst_w as f64)
-                        .round() as i32;
-                    let fy = (((pt.y - self.src_origin_y) as f64 / self.src_h.max(1) as f64)
-                        * self.dst_h as f64)
-                        .round() as i32;
-                    (fx, fy)
-                } else {
-                    (-1, -1)
+                (-1, -1)
+            }
+        };
+        if cx >= 0 && cx < dst_w && cy >= 0 && cy < dst_h {
+            for dy in -6..=6 {
+                let yy = cy + dy;
+                if yy < 0 || yy >= dst_h {
+                    continue;
                 }
-            };
-            if cx >= 0 && cx < self.dst_w && cy >= 0 && cy < self.dst_h {
-                for dy in -6..=6 {
-                    let yy = cy + dy;
-                    if yy < 0 || yy >= self.dst_h {
+                for dx in -6..=6 {
+                    let xx = cx + dx;
+                    if xx < 0 || xx >= dst_w {
                         continue;
                     }
-                    for dx in -6..=6 {
-                        let xx = cx + dx;
-                        if xx < 0 || xx >= self.dst_w {
-                            continue;
-                        }
-                        if dx.abs() <= 1 || dy.abs() <= 1 {
-                            let off = yy as usize * self.stride + xx as usize * 3;
-                            self.buf[off] = 0; // B
-                            self.buf[off + 1] = 255; // G
-                            self.buf[off + 2] = 255; // R
+                    if dx.abs() <= 1 || dy.abs() <= 1 {
+                        let off = yy as usize * stride + xx as usize * 3;
+                        if off + 2 < buf.len() {
+                            buf[off] = 0; // B
+                            buf[off + 1] = 255; // G
+                            buf[off + 2] = 255; // R
                         }
                     }
                 }
@@ -428,7 +555,7 @@ impl CapturePipeline {
                 src_w,
                 src_h,
                 if target_hwnd.is_some() {
-                    "PrintWindow"
+                    "Window(WGC/PrintWindow)"
                 } else {
                     "Desktop"
                 },
@@ -503,38 +630,101 @@ impl CapturePipeline {
         let stop_cap = stop_flag.clone();
         let last_cap = last_frame.clone();
         let t_cap = thread::spawn(move || {
+            enum ActiveCapturer {
+                Wgc(WgcWindowCapturer),
+                Gdi(Capturer),
+            }
+
             let hwnd_opt = hwnd_addr.map(|a| a as win32::HWND);
-            let mut capturer = match Capturer::new(
-                src_origin_x,
-                src_origin_y,
-                src_w,
-                src_h,
-                width,
-                height,
-                hwnd_opt,
-            ) {
-                Ok(c) => c,
-                Err(e) => {
-                    logx::error("VIDEO", &format!("Capturer init error: {}", e));
-                    return;
+            let make_gdi_fallback = || {
+                let (gdi_w, gdi_h) = if let Some(hwnd) = hwnd_opt {
+                    let mut wr = win32::RECT::default();
+                    if unsafe { win32::GetWindowRect(hwnd, &mut wr) } != 0 {
+                        let ww = (wr.right - wr.left).max(1);
+                        let wh = (wr.bottom - wr.top).max(1);
+                        (ww, wh)
+                    } else {
+                        (src_w, src_h)
+                    }
+                } else {
+                    (src_w, src_h)
+                };
+                Capturer::new(
+                    src_origin_x,
+                    src_origin_y,
+                    gdi_w,
+                    gdi_h,
+                    width,
+                    height,
+                    hwnd_opt,
+                )
+            };
+
+            let mut active = if let Some(hwnd) = hwnd_opt {
+                match WgcWindowCapturer::new(hwnd, width, height) {
+                    Ok(wgc) => {
+                        logx::info(
+                            "VIDEO",
+                            &format!("Using WGC background capture for HWND {:p}", hwnd),
+                        );
+                        ActiveCapturer::Wgc(wgc)
+                    }
+                    Err(e) => {
+                        logx::warn(
+                            "VIDEO",
+                            &format!(
+                                "WGC capture unavailable for HWND {:p} ({}); falling back to PrintWindow",
+                                hwnd, e
+                            ),
+                        );
+                        match make_gdi_fallback() {
+                            Ok(c) => ActiveCapturer::Gdi(c),
+                            Err(ge) => {
+                                logx::error("VIDEO", &format!("Capturer init error: {}", ge));
+                                return;
+                            }
+                        }
+                    }
+                }
+            } else {
+                match make_gdi_fallback() {
+                    Ok(c) => ActiveCapturer::Gdi(c),
+                    Err(e) => {
+                        logx::error("VIDEO", &format!("Capturer init error: {}", e));
+                        return;
+                    }
                 }
             };
+
             let period = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
             let mut first = true;
+            let mut wgc_consecutive_errs: u32 = 0;
+            let mut stream_buf: Vec<u8> = Vec::new();
             while !stop_cap.load(Ordering::Relaxed) {
                 let t0 = Instant::now();
                 let cxy = cursor_xy
                     .as_ref()
                     .map(|(ax, ay)| (ax.load(Ordering::Relaxed), ay.load(Ordering::Relaxed)));
-                match capturer.grab_bgr24_raw(false, cxy) {
-                    Ok(_) => {
+                let grab_res: Result<(usize, Vec<u8>), String> = match &mut active {
+                    ActiveCapturer::Wgc(wgc) => {
+                        let stride = wgc.stride();
+                        wgc.grab_bgr24().map(|b| (stride, b.to_vec()))
+                    }
+                    ActiveCapturer::Gdi(gdi) => {
+                        let stride = gdi.stride;
+                        gdi.grab_bgr24_raw(false, cxy).map(|b| (stride, b.to_vec()))
+                    }
+                };
+                match grab_res {
+                    Ok((stride, clean_bgr)) => {
+                        wgc_consecutive_errs = 0;
                         // Publish clean BGR24 frame (without synthetic yellow crosshair) to vision APIs
                         if let Some(ref slot) = shared_latest_frame {
                             let snap = Arc::new(CapturedFrame {
-                                bgr: capturer.buf.clone(),
+                                bgr: clean_bgr.clone(),
                                 width,
                                 height,
-                                stride: capturer.stride,
+                                stride,
                                 screen_origin_x: src_origin_x,
                                 screen_origin_y: src_origin_y,
                                 screen_w: src_w,
@@ -544,37 +734,64 @@ impl CapturePipeline {
                                     .unwrap_or_default()
                                     .as_millis(),
                                 source: "live_stream",
+                                target_hwnd: hwnd_addr,
                             });
                             if let Ok(mut g) = slot.lock() {
                                 *g = Some(snap);
                             }
                         }
-                        // Now overlay yellow crosshair for Skydive video stream
-                        capturer.draw_cursor_crosshair(cxy);
-                        let bgr = &capturer.buf;
+                        // Now overlay yellow crosshair on a separate buffer for Skydive video stream
+                        stream_buf.clear();
+                        stream_buf.extend_from_slice(&clean_bgr);
+                        draw_cursor_crosshair_bgr24(
+                            &mut stream_buf,
+                            width,
+                            height,
+                            stride,
+                            src_origin_x,
+                            src_origin_y,
+                            src_w,
+                            src_h,
+                            cxy,
+                        );
                         if first {
                             first = false;
-                            let sample_sum: u64 = bgr.iter().step_by(997).map(|&b| b as u64).sum();
-                            let sample_cnt = (bgr.len() / 997).max(1) as u64;
+                            let sample_sum: u64 =
+                                stream_buf.iter().step_by(997).map(|&b| b as u64).sum();
+                            let sample_cnt = (stream_buf.len() / 997).max(1) as u64;
                             logx::info(
                                 "VIDEO",
                                 &format!(
                                     "First live frame captured ({} B, mean={:.1})",
-                                    bgr.len(),
+                                    stream_buf.len(),
                                     sample_sum as f64 / sample_cnt as f64
                                 ),
                             );
                         }
                         if let Ok(mut g) = last_cap.lock() {
-                            *g = Some(bgr.to_vec());
+                            *g = Some(stream_buf.clone());
                         }
-                        if stdin.write_all(bgr).is_err() {
+                        if stdin.write_all(&stream_buf).is_err() {
                             break;
                         }
                         let _ = stdin.flush();
                     }
                     Err(e) => {
                         logx::warn("VIDEO", &format!("Capture frame failed: {}", e));
+                        if matches!(active, ActiveCapturer::Wgc(_)) {
+                            wgc_consecutive_errs += 1;
+                            if first || wgc_consecutive_errs >= 3 {
+                                logx::warn(
+                                    "VIDEO",
+                                    "WGC capture failed repeatedly; falling back to PrintWindow",
+                                );
+                                if let Ok(gdi) = make_gdi_fallback() {
+                                    active = ActiveCapturer::Gdi(gdi);
+                                    wgc_consecutive_errs = 0;
+                                    continue;
+                                }
+                            }
+                        }
                         thread::sleep(Duration::from_millis(50));
                     }
                 }
