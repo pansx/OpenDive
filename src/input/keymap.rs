@@ -4,11 +4,18 @@ use crate::platform::win32;
 
 pub fn send_inputs(items: &[win32::INPUT]) {
     unsafe {
-        win32::SendInput(
+        let sent = win32::SendInput(
             items.len() as win32::UINT,
             items.as_ptr(),
             std::mem::size_of::<win32::INPUT>() as i32,
         );
+        if sent as usize != items.len() {
+            let error = std::io::Error::last_os_error();
+            crate::core::logx::warn(
+                "INPUT",
+                &format!("SendInput inserted {sent}/{} events ({error})", items.len()),
+            );
+        }
     }
 }
 

@@ -298,6 +298,7 @@ fn run_headless(args: CliArgs, shared: Arc<SharedAppState>) -> i32 {
         proxy_override: settings.proxy_override,
         debug_mode: args.debug_mode || settings.debug_mode,
         debug_dir: args.debug_dir.or(settings.debug_dir),
+        record_override: None,
         idle_continue_secs: settings.idle_continue_secs,
         idle_stop_secs: settings.idle_stop_secs,
     };
@@ -328,6 +329,9 @@ fn run_headless(args: CliArgs, shared: Arc<SharedAppState>) -> i32 {
                     logx::info("STATE", &format!("Live id={} ({})", session_id, status))
                 }
                 UiEvent::ActionUpdate(a) => logx::info("ACTION", &a),
+                UiEvent::AutoContinue { count, text, reason } => {
+                    logx::info("ACTION", &format!("Auto-continue #{}: {} ({})", count, text, reason))
+                }
                 UiEvent::AiMessage(m) => logx::info("AI", &m),
                 UiEvent::Stats {
                     rtt_ms,

@@ -4,7 +4,7 @@
 
 use crate::core::accounts::{refresh_oauth_token, SharedAppState, StoredAccount};
 use crate::core::auth::CodexAuth;
-use crate::core::recorder::{SessionMeta, SessionRecorder};
+use crate::core::recorder::{LiveRecorder, SessionMeta, SessionRecorder};
 use crate::core::{auth, logx};
 use crate::input::{
     build_command_results_json, now_ntp_ms, CommandAccumulator, CommandExecutor, CommandResult,
@@ -31,6 +31,11 @@ pub enum UiEvent {
     },
     ActionUpdate(String),
     AiMessage(String),
+    AutoContinue {
+        count: u32,
+        text: String,
+        reason: String,
+    },
     Stats {
         rtt_ms: f64,
         frames_sent: u64,
@@ -56,6 +61,8 @@ pub struct SessionConfig {
     pub proxy_override: Option<String>,
     pub debug_mode: bool,
     pub debug_dir: Option<String>,
+    /// Per-session recording override from WebUI chat checkbox (`Some(true)` forces recording).
+    pub record_override: Option<bool>,
     /// Idle time before asking the cheap classifier whether to auto-continue (0 = disabled).
     pub idle_continue_secs: u64,
     /// Hard idle ceiling: stop even when the classifier is unavailable (0 = disabled).
@@ -79,6 +86,7 @@ impl Default for SessionConfig {
             proxy_override: None,
             debug_mode: false,
             debug_dir: None,
+            record_override: None,
             idle_continue_secs: 15,
             idle_stop_secs: 60,
         }
@@ -99,9 +107,18 @@ pub struct SessionSummary {
     pub debug_record_dir: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct SteerCommand {
+    pub text: String,
+    /// `Some(true)`: stop previous recording (if any) and start a new recording;
+    /// `Some(false)`: stop temporary recording when global debug_mode is off;
+    /// `None`: keep current recording untouched.
+    pub record: Option<bool>,
+}
+
 pub struct SessionHandle {
     pub stop_flag: Arc<AtomicBool>,
-    pub steer_tx: mpsc::UnboundedSender<String>,
+    pub steer_tx: mpsc::UnboundedSender<SteerCommand>,
 }
 
 impl SessionHandle {
@@ -110,8 +127,109 @@ impl SessionHandle {
     }
 
     pub fn steer(&self, text: String) -> bool {
-        self.steer_tx.send(text).is_ok()
+        self.steer_tx
+            .send(SteerCommand { text, record: None })
+            .is_ok()
     }
+
+    pub fn steer_with_record(&self, text: String, record: bool) -> bool {
+        self.steer_tx
+            .send(SteerCommand {
+                text,
+                record: Some(record),
+            })
+            .is_ok()
+    }
+}
+
+/// Skydive rejects `session.input` payloads exceeding 2048 UTF-8 bytes.
+/// Keep each bootstrap / `input.text.append` chunk well under that ceiling so
+/// attached Skills and multi-turn transcripts never fail session creation.
+const MAX_PROMPT_CHUNK_BYTES: usize = 1600;
+
+fn split_utf8_chunks(text: &str, max_bytes: usize) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.len() <= max_bytes {
+        return vec![trimmed.to_string()];
+    }
+    let limit = max_bytes.max(64);
+    let mut chunks = Vec::new();
+    let mut rest = trimmed;
+    while !rest.is_empty() {
+        if rest.len() <= limit {
+            chunks.push(rest.to_string());
+            break;
+        }
+        let mut end = limit;
+        while end > 0 && !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == 0 {
+            end = rest.chars().next().map(|c| c.len_utf8()).unwrap_or(rest.len());
+        }
+        let slice = &rest[..end];
+        let cut = slice
+            .rfind("\n\n")
+            .filter(|&p| p >= end / 2)
+            .or_else(|| slice.rfind('\n').filter(|&p| p >= end / 2))
+            .unwrap_or(end);
+        let piece = rest[..cut].trim();
+        if !piece.is_empty() {
+            chunks.push(piece.to_string());
+        }
+        rest = rest[cut..].trim_start();
+    }
+    chunks
+}
+
+fn prepare_prompt_chunks(prompt: &str) -> (String, Vec<String>) {
+    let raw = split_utf8_chunks(prompt, MAX_PROMPT_CHUNK_BYTES);
+    if raw.len() <= 1 {
+        return (raw.into_iter().next().unwrap_or_default(), Vec::new());
+    }
+    let total = raw.len();
+    let mut tagged: Vec<String> = raw
+        .into_iter()
+        .enumerate()
+        .map(|(i, body)| {
+            if i + 1 < total {
+                format!(
+                    "[Part {}/{} — more instructions follow, wait for the final part before acting]\n{}",
+                    i + 1,
+                    total,
+                    body
+                )
+            } else {
+                format!("[Part {}/{} — final part, now execute the task]\n{}", i + 1, total, body)
+            }
+        })
+        .collect();
+    let first = tagged.remove(0);
+    (first, tagged)
+}
+
+fn push_recording_chat_notice(shared_state: &SharedAppState, dir: &std::path::Path) {
+    let mp4_path = dir.join("recording.mp4");
+    let h264_path = dir.join("video.h264");
+    let mp4_bytes = mp4_path.metadata().map(|m| m.len()).unwrap_or(0);
+    let h264_bytes = h264_path.metadata().map(|m| m.len()).unwrap_or(0);
+    if mp4_bytes == 0 && h264_bytes == 0 {
+        return;
+    }
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let payload = json!({
+        "name": name,
+        "dir": dir.to_string_lossy(),
+        "has_mp4": mp4_bytes > 0,
+        "mp4_bytes": mp4_bytes,
+        "h264_bytes": h264_bytes,
+    });
+    shared_state.push_agent_message("recording", payload.to_string());
 }
 
 pub async fn run_session(
@@ -120,7 +238,7 @@ pub async fn run_session(
     stop_flag: Arc<AtomicBool>,
     mic_enabled: Arc<AtomicBool>,
     mic_level: Arc<std::sync::atomic::AtomicU32>,
-    mut steer_rx: mpsc::UnboundedReceiver<String>,
+    mut steer_rx: mpsc::UnboundedReceiver<SteerCommand>,
     ui_tx: mpsc::UnboundedSender<UiEvent>,
 ) -> SessionSummary {
     let t_start = Instant::now();
@@ -196,24 +314,11 @@ pub async fn run_session(
         (None, geo.origin_x, geo.origin_y, geo.width, geo.height)
     };
 
-    // Optional full-lifecycle Debug Recorder (saves video.h264, video_frames.jsonl, audio.wav, events.jsonl, manifest.json)
-    let recorder: Option<Arc<SessionRecorder>> = if cfg.debug_mode {
-        let base_dir = cfg
-            .debug_dir
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                shared_state
-                    .store
-                    .lock()
-                    .unwrap()
-                    .data_dir()
-                    .join("recordings")
-            });
-        let meta = SessionMeta {
-            prompt: cfg.prompt.clone(),
+    // Optional full-lifecycle Recorder (saves video.h264, recording.mp4, video_frames.jsonl, audio.wav, events.jsonl, manifest.json)
+    let recordings_base_dir = shared_state.recordings_base_dir(cfg.debug_dir.as_deref());
+    let build_meta = |prompt: String, session_id: Option<String>, account_label: Option<String>| {
+        SessionMeta {
+            prompt,
             model: cfg.model.clone(),
             reasoning: cfg.reasoning.clone(),
             fps: cfg.fps,
@@ -225,12 +330,18 @@ pub async fn run_session(
             screen_height: src_h,
             window_title: cfg.window_title.clone(),
             enable_mic: cfg.enable_mic,
-            account_label: None,
-            session_id: None,
-        };
-        match SessionRecorder::start(&base_dir, meta) {
+            account_label,
+            session_id,
+        }
+    };
+    let should_record = cfg.record_override.unwrap_or(cfg.debug_mode);
+    let initial_recorder: Option<Arc<SessionRecorder>> = if should_record {
+        let meta = build_meta(cfg.prompt.clone(), None, None);
+        match SessionRecorder::start(&recordings_base_dir, meta) {
             Ok(rec) => {
-                summary.debug_record_dir = Some(rec.dir().to_string_lossy().to_string());
+                let dir_str = rec.dir().to_string_lossy().to_string();
+                summary.debug_record_dir = Some(dir_str.clone());
+                shared_state.set_recording_status(Some(dir_str));
                 rec.record_event(
                     "session.start",
                     json!({
@@ -247,12 +358,33 @@ pub async fn run_session(
                 Some(rec)
             }
             Err(e) => {
-                logx::warn("REC", &format!("Debug recorder failed to start: {}", e));
+                logx::warn("REC", &format!("Recorder failed to start: {}", e));
+                shared_state.set_recording_status(None);
                 None
             }
         }
     } else {
+        shared_state.set_recording_status(None);
         None
+    };
+    let recorder = LiveRecorder::new(initial_recorder);
+
+    struct RecordingCleanupGuard {
+        shared: Arc<SharedAppState>,
+        recorder: LiveRecorder,
+    }
+    impl Drop for RecordingCleanupGuard {
+        fn drop(&mut self) {
+            if self.recorder.is_active() {
+                self.recorder
+                    .finalize_sync(json!({ "interrupted": true }));
+            }
+            self.shared.set_recording_status(None);
+        }
+    }
+    let _rec_guard = RecordingCleanupGuard {
+        shared: shared_state.clone(),
+        recorder: recorder.clone(),
     };
 
     emit(UiEvent::Connecting("Starting WebRTC…".to_string()));
@@ -292,17 +424,33 @@ pub async fn run_session(
         "RTC",
         &format!("Gathered offer ({} ICE candidates)", cand_count),
     );
-    if let Some(ref rec) = recorder {
-        rec.record_event(
-            "signaling.offer",
-            json!({ "ice_candidates": cand_count, "sdp_bytes": offer_sdp.len() }),
-        );
-    }
+    recorder.record_event(
+        "signaling.offer",
+        json!({ "ice_candidates": cand_count, "sdp_bytes": offer_sdp.len() }),
+    );
 
     if stop_flag.load(Ordering::Relaxed) {
         emit(UiEvent::Finished("Cancelled".to_string()));
         shared_state.set_live_status("Idle", None, None);
         return summary;
+    }
+
+    // Skydive enforces a 2048 UTF-8 byte ceiling on `session.input`.
+    // When Skills or prior chat history make the prompt longer, send Part 1 in
+    // `session.input` and immediately flush the remaining parts via `input.text.append`
+    // once `session.created` arrives.
+    let (bootstrap_prompt, deferred_prompt_chunks) = prepare_prompt_chunks(&cfg.prompt);
+    if !deferred_prompt_chunks.is_empty() {
+        logx::info(
+            "SESSION",
+            &format!(
+                "Prompt is {} UTF-8 bytes (> {} limit); splitting into {} parts (1 bootstrap + {} appended)",
+                cfg.prompt.len(),
+                MAX_PROMPT_CHUNK_BYTES,
+                1 + deferred_prompt_chunks.len(),
+                deferred_prompt_chunks.len()
+            ),
+        );
     }
 
     // Signaling with automatic OAuth refresh & multi-account failover.
@@ -311,7 +459,7 @@ pub async fn run_session(
         emit(UiEvent::Connecting("Connecting to Skydive…".to_string()));
         match signaling::exchange_offer(
             &fb,
-            &cfg.prompt,
+            &bootstrap_prompt,
             &offer_sdp,
             &cfg.model,
             &cfg.reasoning,
@@ -395,7 +543,7 @@ pub async fn run_session(
             let codex_auth = acct.to_codex_auth();
             match signaling::exchange_offer(
                 &codex_auth,
-                &cfg.prompt,
+                &bootstrap_prompt,
                 &offer_sdp,
                 &cfg.model,
                 &cfg.reasoning,
@@ -430,7 +578,7 @@ pub async fn run_session(
                                     }
                                     if let Ok(ans2) = signaling::exchange_offer(
                                         &acct.to_codex_auth(),
-                                        &cfg.prompt,
+                                        &bootstrap_prompt,
                                         &offer_sdp,
                                         &cfg.model,
                                         &cfg.reasoning,
@@ -496,17 +644,15 @@ pub async fn run_session(
         }
     };
 
-    if let Some(ref rec) = recorder {
-        rec.update_meta(answer.session_id.clone(), Some(active_acct_label.clone()));
-        rec.record_event(
-            "signaling.answer",
-            json!({
-                "session_id": answer.session_id,
-                "account": active_acct_label,
-                "sdp_bytes": answer.sdp.len(),
-            }),
-        );
-    }
+    recorder.update_meta(answer.session_id.clone(), Some(active_acct_label.clone()));
+    recorder.record_event(
+        "signaling.answer",
+        json!({
+            "session_id": answer.session_id,
+            "account": active_acct_label,
+            "sdp_bytes": answer.sdp.len(),
+        }),
+    );
 
     if let Err(e) = rtc.set_answer_sdp(&answer.sdp) {
         logx::error("RTC", &e);
@@ -524,9 +670,7 @@ pub async fn run_session(
         match tokio::time::timeout(Duration::from_millis(100), rtc_rx.recv()).await {
             Ok(Some(RtcEvent::DataMessage(txt))) => {
                 if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                    if let Some(ref rec) = recorder {
-                        rec.record_event("rtc.recv", v.clone());
-                    }
+                    recorder.record_event("rtc.recv", v.clone());
                     match v.get("type").and_then(|t| t.as_str()).unwrap_or("") {
                         "session.created" => {
                             session_id = v
@@ -583,14 +727,34 @@ pub async fn run_session(
     }
 
     summary.session_id = session_id.clone();
-    if let Some(ref rec) = recorder {
-        rec.update_meta(session_id.clone(), Some(active_acct_label.clone()));
-    }
+    recorder.update_meta(session_id.clone(), Some(active_acct_label.clone()));
     shared_state.set_live_status("Live", Some(active_acct_label.clone()), session_id.clone());
     emit(UiEvent::Live {
         session_id: session_id.clone().unwrap_or_default(),
         status: format!("Live · {}", active_acct_label),
     });
+
+    // Deliver any remaining prompt chunks (e.g. attached Skill instructions) right after session.created
+    for (idx, chunk) in deferred_prompt_chunks.iter().enumerate() {
+        let msg_val = json!({
+            "type": "input.text.append",
+            "event_id": format!("evt_{}", &Uuid::new_v4().simple().to_string()[..12]),
+            "source": "typed",
+            "text": chunk,
+        });
+        let ok = rtc.send_json(&msg_val.to_string());
+        recorder.record_event("rtc.send", json!({ "ok": ok, "payload": msg_val }));
+        logx::info(
+            "SESSION",
+            &format!(
+                "Sent deferred prompt part {}/{} ({} bytes, ok={})",
+                idx + 2,
+                1 + deferred_prompt_chunks.len(),
+                chunk.len(),
+                ok
+            ),
+        );
+    }
 
     // Shared cursor tracking (used in PrintWindow test mode) + inspect keyframe flag
     let cursor_ax = Arc::new(AtomicI32::new(cfg.width / 2));
@@ -656,6 +820,7 @@ pub async fn run_session(
     let note_seq_w = note_seq.clone();
     let (fw, fh) = (cfg.width, cfg.height);
 
+    let exec_force_kf = force_kf.clone();
     let exec_thread = std::thread::spawn(move || {
         let mut executor = CommandExecutor::new(
             fw,
@@ -665,7 +830,7 @@ pub async fn run_session(
             src_w,
             src_h,
             hwnd_addr.map(|a| a as win32::HWND),
-            force_kf,
+            exec_force_kf,
             stop_w.clone(),
         );
         while let Ok(batch) = cmd_rx.recv() {
@@ -681,17 +846,15 @@ pub async fn run_session(
                             &rc.command_id[..rc.command_id.len().min(14)],
                         ),
                     );
-                    if let Some(ref rec) = rec_exec {
-                        rec.record_event(
-                            "cmd.exec",
-                            json!({
-                                "batch_seq": rc.batch_seq,
-                                "command_id": rc.command_id,
-                                "command": rc.command,
-                                "status": "skipped",
-                            }),
-                        );
-                    }
+                    rec_exec.record_event(
+                        "cmd.exec",
+                        json!({
+                            "batch_seq": rc.batch_seq,
+                            "command_id": rc.command_id,
+                            "command": rc.command,
+                            "status": "skipped",
+                        }),
+                    );
                     results.push(CommandResult {
                         command_id: rc.command_id,
                         status: "skipped",
@@ -722,23 +885,21 @@ pub async fn run_session(
                         outcome.status
                     ),
                 );
-                if let Some(ref rec) = rec_exec {
-                    rec.record_event(
-                        "cmd.exec",
-                        json!({
-                            "batch_seq": rc.batch_seq,
-                            "command_id": rc.command_id,
-                            "command": rc.command,
-                            "cursor_before": cursor_before,
-                            "cursor_after": cursor_after,
-                            "status": outcome.status,
-                            "summary": outcome.summary,
-                            "code": outcome.code,
-                            "output": outcome.output,
-                            "timestamp_ntp_ms": ts,
-                        }),
-                    );
-                }
+                rec_exec.record_event(
+                    "cmd.exec",
+                    json!({
+                        "batch_seq": rc.batch_seq,
+                        "command_id": rc.command_id,
+                        "command": rc.command,
+                        "cursor_before": cursor_before,
+                        "cursor_after": cursor_after,
+                        "status": outcome.status,
+                        "summary": outcome.summary,
+                        "code": outcome.code,
+                        "output": outcome.output,
+                        "timestamp_ntp_ms": ts,
+                    }),
+                );
                 if let Some(note) = outcome.ui_note.clone() {
                     if let Ok(mut g) = last_note_w.lock() {
                         *g = Some(note.clone());
@@ -773,10 +934,8 @@ pub async fn run_session(
             if !results.is_empty() {
                 let ack = build_command_results_json(&results);
                 let ok = rtc_w.send_json(&ack);
-                if let Some(ref rec) = rec_exec {
-                    if let Ok(v) = serde_json::from_str::<Value>(&ack) {
-                        rec.record_event("rtc.send", json!({ "ok": ok, "payload": v }));
-                    }
+                if let Ok(v) = serde_json::from_str::<Value>(&ack) {
+                    rec_exec.record_event("rtc.send", json!({ "ok": ok, "payload": v }));
                 }
                 logx::info(
                     "RTC",
@@ -866,9 +1025,7 @@ pub async fn run_session(
                             "text": "继续",
                         });
                         let ok = rtc.send_json(&msg_val.to_string());
-                        if let Some(ref rec) = recorder {
-                            rec.record_event("rtc.send", json!({ "ok": ok, "payload": msg_val }));
-                        }
+                        recorder.record_event("rtc.send", json!({ "ok": ok, "payload": msg_val }));
                         auto_continues += 1;
                         last_continue = Some(Instant::now());
                         logx::info(
@@ -880,10 +1037,11 @@ pub async fn run_session(
                                 ok
                             ),
                         );
-                        emit(UiEvent::ActionUpdate(format!(
-                            "Auto-continue #{}",
-                            auto_continues
-                        )));
+                        emit(UiEvent::AutoContinue {
+                            count: auto_continues,
+                            text: "继续".to_string(),
+                            reason: "检测到阶段性汇报".to_string(),
+                        });
                         continue;
                     }
                     last_auto_seq = seq;
@@ -918,22 +1076,28 @@ pub async fn run_session(
                     && last_continue.map(|t| t.elapsed() >= idle_continue).unwrap_or(true)
                 {
                     // Ask the cheapest model whether the last reply actually invites more work.
-                    // YES -> send "继续"; NO -> the reply needs a human or the task is done, so stop.
+                    // When the model went silent mid-task without sending any text message,
+                    // nudge it directly instead of skipping auto-continue.
                     let last_msg = last_note
                         .lock()
                         .ok()
                         .and_then(|g| g.clone())
                         .unwrap_or_default();
-                    let verdict = match watchdog_auth.as_ref() {
-                        Some(a) => {
-                            crate::net::classifier::should_auto_continue(
-                                a,
-                                &last_msg,
-                                watchdog_proxy.as_deref(),
-                            )
-                            .await
+                    let silent_stall = last_msg.trim().is_empty();
+                    let verdict = if silent_stall {
+                        Some(true)
+                    } else {
+                        match watchdog_auth.as_ref() {
+                            Some(a) => {
+                                crate::net::classifier::should_auto_continue(
+                                    a,
+                                    &last_msg,
+                                    watchdog_proxy.as_deref(),
+                                )
+                                .await
+                            }
+                            None => None,
                         }
-                        None => None,
                     };
 
                     match verdict {
@@ -949,24 +1113,29 @@ pub async fn run_session(
                             });
                             let msg = msg_val.to_string();
                             let ok = rtc.send_json(&msg);
-                            if let Some(ref rec) = recorder {
-                                rec.record_event("rtc.send", json!({ "ok": ok, "payload": msg_val }));
-                            }
+                            recorder.record_event("rtc.send", json!({ "ok": ok, "payload": msg_val }));
                             auto_continues += 1;
                             last_continue = Some(Instant::now());
+                            let reason = if silent_stall {
+                                format!("静默闲置 {} 秒自动唤醒", idle_continue.as_secs())
+                            } else {
+                                format!("闲置 {} 秒后判定可继续", idle_continue.as_secs())
+                            };
                             logx::info(
                                 "SESSION",
                                 &format!(
-                                    "Idle {:.0}s: classifier said continue -> auto-continue #{} (ok={})",
+                                    "Idle {:.0}s: {} -> auto-continue #{} (ok={})",
                                     idle.as_secs_f64(),
+                                    if silent_stall { "no assistant text (silent stall)" } else { "classifier said continue" },
                                     auto_continues,
                                     ok
                                 ),
                             );
-                            emit(UiEvent::ActionUpdate(format!(
-                                "Auto-continue #{}",
-                                auto_continues
-                            )));
+                            emit(UiEvent::AutoContinue {
+                                count: auto_continues,
+                                text: "继续".to_string(),
+                                reason,
+                            });
                         }
                         Some(false) => {
                             // The reply needs the human (question, missing credentials, hard blocker,
@@ -1003,17 +1172,15 @@ pub async fn run_session(
             _ = stats_tick.tick() => {
                 rtc.request_stats();
                 let st = rtc.stats();
-                if let Some(ref rec) = recorder {
-                    rec.record_event(
-                        "rtc.stats",
-                        json!({
-                            "rtt_ms": st.rtt_ms,
-                            "frames_sent": st.frames_sent,
-                            "bytes_sent": st.bytes_sent,
-                            "packets_sent": st.packets_sent,
-                        }),
-                    );
-                }
+                recorder.record_event(
+                    "rtc.stats",
+                    json!({
+                        "rtt_ms": st.rtt_ms,
+                        "frames_sent": st.frames_sent,
+                        "bytes_sent": st.bytes_sent,
+                        "packets_sent": st.packets_sent,
+                    }),
+                );
                 shared_state.update_live_metrics(Some(st.rtt_ms), None);
                 emit(UiEvent::Stats {
                     rtt_ms: st.rtt_ms,
@@ -1022,22 +1189,113 @@ pub async fn run_session(
                 });
             }
             steer_opt = steer_rx.recv() => {
-                if let Some(text) = steer_opt {
-                    let trimmed = text.trim();
+                if let Some(cmd) = steer_opt {
+                    let trimmed = cmd.text.trim();
                     if !trimmed.is_empty() {
-                        let msg_val = json!({
-                            "type": "input.text.append",
-                            "event_id": format!("evt_{}", &Uuid::new_v4().simple().to_string()[..12]),
-                            "source": "typed",
-                            "text": trimmed,
-                        });
-                        let msg = msg_val.to_string();
-                        let ok = rtc.send_json(&msg);
-                        if let Some(ref rec) = recorder {
-                            rec.record_event("rtc.send", json!({ "ok": ok, "payload": msg_val }));
+                        match cmd.record {
+                            Some(true) => {
+                                let meta = build_meta(
+                                    trimmed.to_string(),
+                                    session_id.clone(),
+                                    Some(active_acct_label.clone()),
+                                );
+                                match SessionRecorder::start(&recordings_base_dir, meta) {
+                                    Ok(new_rec) => {
+                                        let new_dir = new_rec.dir().to_string_lossy().to_string();
+                                        new_rec.record_event(
+                                            "session.start",
+                                            json!({
+                                                "rotated": true,
+                                                "trigger": "chat_send",
+                                                "session_id": session_id,
+                                                "account": active_acct_label,
+                                                "model": cfg.model,
+                                                "reasoning": cfg.reasoning,
+                                                "fps": cfg.fps,
+                                                "frame_size": [cfg.width, cfg.height],
+                                                "screen_geometry": [src_ox, src_oy, src_w, src_h],
+                                                "window_title": cfg.window_title,
+                                                "prompt": trimmed,
+                                                "enable_mic": cfg.enable_mic,
+                                            }),
+                                        );
+                                        let shared_cb = shared_state.clone();
+                                        recorder.rotate_async_with_callback(
+                                            Some(new_rec),
+                                            json!({
+                                                "rotated": true,
+                                                "trigger": "chat_send",
+                                                "session_id": session_id,
+                                                "next_recording_dir": new_dir,
+                                            }),
+                                            move |old_dir| {
+                                                push_recording_chat_notice(&shared_cb, &old_dir);
+                                            },
+                                        );
+                                        force_kf.store(true, Ordering::SeqCst);
+                                        summary.debug_record_dir = Some(new_dir.clone());
+                                        shared_state.set_recording_status(Some(new_dir.clone()));
+                                        logx::info("REC", &format!("Rotated live recording -> {}", new_dir));
+                                    }
+                                    Err(e) => {
+                                        logx::warn("REC", &format!("Failed rotating live recording: {}", e));
+                                    }
+                                }
+                            }
+                            Some(false) if !cfg.debug_mode && recorder.is_active() => {
+                                let shared_cb = shared_state.clone();
+                                recorder.rotate_async_with_callback(
+                                    None,
+                                    json!({
+                                        "stopped_by_chat_toggle": true,
+                                        "session_id": session_id,
+                                    }),
+                                    move |old_dir| {
+                                        push_recording_chat_notice(&shared_cb, &old_dir);
+                                    },
+                                );
+                                shared_state.set_recording_status(None);
+                                logx::info("REC", "Stopped temporary chat recording (record toggle off)");
+                            }
+                            _ => {}
                         }
-                        logx::info("STEER", &format!("Sent steering text ({} chars, ok={})", trimmed.len(), ok));
-                        emit(UiEvent::ActionUpdate(format!("Sent: {}", trimmed)));
+                        let chunks = split_utf8_chunks(trimmed, MAX_PROMPT_CHUNK_BYTES);
+                        let mut all_ok = true;
+                        for (idx, chunk) in chunks.iter().enumerate() {
+                            let msg_val = json!({
+                                "type": "input.text.append",
+                                "event_id": format!("evt_{}", &Uuid::new_v4().simple().to_string()[..12]),
+                                "source": "typed",
+                                "text": chunk,
+                            });
+                            let msg = msg_val.to_string();
+                            let ok = rtc.send_json(&msg);
+                            all_ok &= ok;
+                            recorder.record_event("rtc.send", json!({ "ok": ok, "payload": msg_val }));
+                            if chunks.len() > 1 {
+                                logx::info(
+                                    "STEER",
+                                    &format!(
+                                        "Sent steering part {}/{} ({} bytes, ok={})",
+                                        idx + 1,
+                                        chunks.len(),
+                                        chunk.len(),
+                                        ok
+                                    ),
+                                );
+                            }
+                        }
+                        logx::info(
+                            "STEER",
+                            &format!(
+                                "Sent steering text ({} bytes in {} part(s), ok={})",
+                                trimmed.len(),
+                                chunks.len(),
+                                all_ok
+                            ),
+                        );
+                        let preview: String = trimmed.chars().take(120).collect();
+                        emit(UiEvent::ActionUpdate(format!("Sent: {}", preview)));
                     }
                 }
             }
@@ -1045,9 +1303,7 @@ pub async fn run_session(
                 match ev_opt {
                     Ok(Some(RtcEvent::DataMessage(txt))) => {
                         if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                            if let Some(ref rec) = recorder {
-                                rec.record_event("rtc.recv", v.clone());
-                            }
+                            recorder.record_event("rtc.recv", v.clone());
                             // Any inbound model traffic counts as activity for the watchdog.
                             last_activity = Instant::now();
                             last_continue = None;
@@ -1110,32 +1366,25 @@ pub async fn run_session(
     summary.commands_executed = exec_count.load(Ordering::Relaxed);
     summary.finished = exec_finished.load(Ordering::Relaxed);
 
-    if let Some(ref rec) = recorder {
-        rec.record_event(
-            "session.end",
-            json!({
-                "elapsed_s": (summary.elapsed_s * 100.0).round() / 100.0,
-                "frames_pushed": summary.frames_pushed,
-                "keyframes_pushed": summary.keyframes_pushed,
-                "pli_requests": summary.pli_requests,
-                "commands_executed": summary.commands_executed,
-                "finished": summary.finished,
-                "error": summary.error,
-            }),
-        );
-        rec.finalize(json!({
-            "session_id": summary.session_id,
-            "elapsed_s": (summary.elapsed_s * 100.0).round() / 100.0,
-            "frames_pushed": summary.frames_pushed,
-            "keyframes_pushed": summary.keyframes_pushed,
-            "pli_requests": summary.pli_requests,
-            "rtc_frames_sent": summary.rtc_stats.frames_sent,
-            "rtc_bytes_sent": summary.rtc_stats.bytes_sent,
-            "rtc_rtt_ms": (summary.rtc_stats.rtt_ms * 10.0).round() / 10.0,
-            "commands_executed": summary.commands_executed,
-            "finished": summary.finished,
-            "error": summary.error,
-        }));
+    if let Some(dir) = recorder.current_dir() {
+        summary.debug_record_dir = Some(dir.to_string_lossy().to_string());
+    }
+    let finalized_dir = recorder.finalize_sync(json!({
+        "session_id": summary.session_id,
+        "elapsed_s": (summary.elapsed_s * 100.0).round() / 100.0,
+        "frames_pushed": summary.frames_pushed,
+        "keyframes_pushed": summary.keyframes_pushed,
+        "pli_requests": summary.pli_requests,
+        "rtc_frames_sent": summary.rtc_stats.frames_sent,
+        "rtc_bytes_sent": summary.rtc_stats.bytes_sent,
+        "rtc_rtt_ms": (summary.rtc_stats.rtt_ms * 10.0).round() / 10.0,
+        "commands_executed": summary.commands_executed,
+        "finished": summary.finished,
+        "error": summary.error,
+    }));
+    shared_state.set_recording_status(None);
+    if let Some(dir) = finalized_dir {
+        push_recording_chat_notice(&shared_state, &dir);
     }
 
     if summary.finished {
@@ -1149,4 +1398,28 @@ pub async fn run_session(
         emit(UiEvent::Finished("Disconnected".to_string()));
     }
     summary
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_split_utf8_chunks_respects_boundaries_and_limit() {
+        let short = "开始钓鱼";
+        let (first, rest) = prepare_prompt_chunks(short);
+        assert_eq!(first, short);
+        assert!(rest.is_empty());
+
+        let long = (0..120)
+            .map(|i| format!("第{}行：按住左键瞄准鱼影后等待右下角变色再收杆\n", i))
+            .collect::<String>();
+        assert!(long.len() > 2048);
+        let (first, rest) = prepare_prompt_chunks(&long);
+        assert!(!rest.is_empty());
+        assert!(first.len() < 1900);
+        for c in &rest {
+            assert!(c.len() < 1900);
+        }
+    }
 }

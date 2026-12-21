@@ -14,12 +14,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs::{self, File};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const AUDIO_SAMPLE_RATE: u32 = 48_000;
 const AUDIO_CHANNELS: u16 = 1;
@@ -76,6 +80,100 @@ enum RecMsg {
     Finalize(Value),
 }
 
+/// Thread-safe hot-swappable recorder handle shared across session, capture, audio, and executor threads.
+#[derive(Clone, Default)]
+pub struct LiveRecorder {
+    inner: Arc<Mutex<Option<Arc<SessionRecorder>>>>,
+}
+
+impl LiveRecorder {
+    pub fn new(initial: Option<Arc<SessionRecorder>>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(initial)),
+        }
+    }
+
+    pub fn current(&self) -> Option<Arc<SessionRecorder>> {
+        self.inner.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.inner.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    pub fn current_dir(&self) -> Option<PathBuf> {
+        self.current().map(|r| r.dir().to_path_buf())
+    }
+
+    /// Atomically switch to `next` (or stop if `None`), finalizing the previous recorder
+    /// on a background thread so live WebRTC/audio/UI threads are never stalled.
+    #[allow(dead_code)]
+    pub fn rotate_async(
+        &self,
+        next: Option<Arc<SessionRecorder>>,
+        finalize_summary: Value,
+    ) -> Option<PathBuf> {
+        self.rotate_async_with_callback(next, finalize_summary, |_| {})
+    }
+
+    pub fn rotate_async_with_callback<F>(
+        &self,
+        next: Option<Arc<SessionRecorder>>,
+        finalize_summary: Value,
+        on_finalized: F,
+    ) -> Option<PathBuf>
+    where
+        F: FnOnce(PathBuf) + Send + 'static,
+    {
+        let next_dir = next.as_ref().map(|r| r.dir().to_path_buf());
+        let prev = self
+            .inner
+            .lock()
+            .ok()
+            .and_then(|mut g| std::mem::replace(&mut *g, next));
+        if let Some(old) = prev {
+            thread::spawn(move || {
+                let dir = old.dir().to_path_buf();
+                old.record_event("session.end", finalize_summary.clone());
+                old.finalize(finalize_summary);
+                on_finalized(dir);
+            });
+        }
+        next_dir
+    }
+
+    /// Synchronously finalize and clear the active recorder (used when a session ends).
+    pub fn finalize_sync(&self, finalize_summary: Value) -> Option<PathBuf> {
+        let prev = self.inner.lock().ok().and_then(|mut g| g.take());
+        if let Some(old) = prev {
+            let dir = old.dir().to_path_buf();
+            old.record_event("session.end", finalize_summary.clone());
+            old.finalize(finalize_summary);
+            Some(dir)
+        } else {
+            None
+        }
+    }
+
+    pub fn update_meta(&self, session_id: Option<String>, account_label: Option<String>) {
+        if let Some(rec) = self.current() {
+            rec.update_meta(session_id, account_label);
+        }
+    }
+
+    pub fn record_event(&self, kind: &'static str, data: Value) {
+        if let Some(rec) = self.current() {
+            rec.record_event(kind, data);
+        }
+    }
+
+    pub fn record_audio_pcm(&self, samples: &[i16], muted: bool, rms: f32) {
+        if let Some(rec) = self.current() {
+            rec.record_audio_pcm(samples, muted, rms);
+        }
+    }
+}
+
 pub struct SessionRecorder {
     dir: PathBuf,
     started_instant: Instant,
@@ -116,6 +214,7 @@ impl SessionRecorder {
             0,
             0,
             0,
+            None,
             None,
         );
 
@@ -413,6 +512,7 @@ fn run_writer(
                     audio_samples,
                     seq,
                     None,
+                    None,
                 );
             }
             RecMsg::Finalize(summary) => {
@@ -427,6 +527,10 @@ fn run_writer(
     let _ = vidx_w.flush();
     let _ = patch_wav_header(&mut wav_file, audio_samples * 2);
     let _ = wav_file.flush();
+    drop(video_w);
+    drop(wav_file);
+
+    let mp4_file = remux_recording_mp4(&dir, meta.fps.max(1), video_frames, audio_samples);
 
     let ended_unix_ms = now_unix_ms();
     let _ = write_manifest(
@@ -439,8 +543,102 @@ fn run_writer(
         video_bytes,
         audio_samples,
         seq,
+        mp4_file.as_deref(),
         final_summary,
     );
+}
+
+fn remux_recording_mp4(
+    dir: &Path,
+    fps: u32,
+    video_frames: u64,
+    audio_samples: u64,
+) -> Option<String> {
+    if video_frames == 0 {
+        return None;
+    }
+    let ffmpeg = match crate::media::capture::find_ffmpeg() {
+        Ok(p) => p,
+        Err(e) => {
+            logx::warn("REC", &format!("Skipping MP4 remux (ffmpeg unavailable): {}", e));
+            return None;
+        }
+    };
+    let h264_path = dir.join("video.h264");
+    let wav_path = dir.join("audio.wav");
+    let mp4_path = dir.join("recording.mp4");
+    let fps_str = fps.clamp(1, 60).to_string();
+
+    if audio_samples > 0 && wav_path.exists() {
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-r",
+                &fps_str,
+                "-f",
+                "h264",
+                "-i",
+                &h264_path.to_string_lossy(),
+                "-i",
+                &wav_path.to_string_lossy(),
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-shortest",
+                "-movflags",
+                "+faststart",
+                &mp4_path.to_string_lossy(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        if status.map(|s| s.success()).unwrap_or(false)
+            && mp4_path.metadata().map(|m| m.len() > 0).unwrap_or(false)
+        {
+            logx::info("REC", &format!("MP4 saved (video+audio) -> {}", mp4_path.display()));
+            return Some("recording.mp4".to_string());
+        }
+    }
+
+    let status = Command::new(&ffmpeg)
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-r",
+            &fps_str,
+            "-f",
+            "h264",
+            "-i",
+            &h264_path.to_string_lossy(),
+            "-c:v",
+            "copy",
+            "-movflags",
+            "+faststart",
+            &mp4_path.to_string_lossy(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    if status.map(|s| s.success()).unwrap_or(false)
+        && mp4_path.metadata().map(|m| m.len() > 0).unwrap_or(false)
+    {
+        logx::info("REC", &format!("MP4 saved (video) -> {}", mp4_path.display()));
+        Some("recording.mp4".to_string())
+    } else {
+        let _ = fs::remove_file(&mp4_path);
+        logx::warn("REC", &format!("MP4 remux failed for {}", dir.display()));
+        None
+    }
 }
 
 fn write_wav_header(file: &mut File, data_bytes: u64) -> std::io::Result<()> {
@@ -486,6 +684,7 @@ fn write_manifest(
     video_bytes: u64,
     audio_samples: u64,
     event_count: u64,
+    mp4_file: Option<&str>,
     summary: Option<Value>,
 ) -> std::io::Result<()> {
     let doc = json!({
@@ -500,6 +699,7 @@ fn write_manifest(
             "video": "video.h264",
             "video_frames": "video_frames.jsonl",
             "audio": "audio.wav",
+            "mp4": mp4_file,
         },
         "media": {
             "video_codec": "h264_annexb",
@@ -633,6 +833,72 @@ mod tests {
         let events_txt = fs::read_to_string(dir.join("events.jsonl")).unwrap();
         assert!(events_txt.contains("\"kind\":\"cmd.exec\""));
         assert!(events_txt.contains("\"kind\":\"audio.sync\""));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_live_recorder_rotate_stops_previous_and_starts_new() {
+        let base = std::env::temp_dir()
+            .join(format!("opendive_rotate_test_{}", Uuid::new_v4().simple()));
+        let make_meta = |prompt: &str| SessionMeta {
+            prompt: prompt.to_string(),
+            model: "sd-fast".to_string(),
+            reasoning: "low".to_string(),
+            fps: 8,
+            frame_width: 1280,
+            frame_height: 720,
+            screen_origin_x: 0,
+            screen_origin_y: 0,
+            screen_width: 1920,
+            screen_height: 1080,
+            window_title: None,
+            enable_mic: false,
+            account_label: None,
+            session_id: Some("rtc_rotate".to_string()),
+        };
+
+        let rec1 = SessionRecorder::start(&base, make_meta("first")).expect("rec1");
+        let dir1 = rec1.dir().to_path_buf();
+        let live = LiveRecorder::new(Some(rec1));
+        live.record_event("msg.first", json!({ "n": 1 }));
+
+        let rec2 = SessionRecorder::start(&base, make_meta("second")).expect("rec2");
+        let dir2 = rec2.dir().to_path_buf();
+        assert_ne!(dir1, dir2);
+
+        let next_dir = live.rotate_async(Some(rec2), json!({ "rotated": true }));
+        assert_eq!(next_dir.as_deref(), Some(dir2.as_path()));
+        live.record_event("msg.second", json!({ "n": 2 }));
+        live.finalize_sync(json!({ "finished": true }));
+
+        // Wait briefly for background finalize of rec1
+        for _ in 0..50 {
+            if let Ok(raw) = fs::read_to_string(dir1.join("manifest.json")) {
+                if let Ok(m) = serde_json::from_str::<Value>(&raw) {
+                    if m["ended_unix_ms"].is_u64() {
+                        break;
+                    }
+                }
+            }
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let m1: Value =
+            serde_json::from_str(&fs::read_to_string(dir1.join("manifest.json")).unwrap()).unwrap();
+        let m2: Value =
+            serde_json::from_str(&fs::read_to_string(dir2.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(m1["meta"]["prompt"], "first");
+        assert!(m1["ended_unix_ms"].is_u64());
+        assert_eq!(m1["summary"]["rotated"], true);
+        assert_eq!(m2["meta"]["prompt"], "second");
+        assert!(m2["ended_unix_ms"].is_u64());
+        assert!(fs::read_to_string(dir1.join("events.jsonl"))
+            .unwrap()
+            .contains("msg.first"));
+        assert!(fs::read_to_string(dir2.join("events.jsonl"))
+            .unwrap()
+            .contains("msg.second"));
 
         let _ = fs::remove_dir_all(&base);
     }

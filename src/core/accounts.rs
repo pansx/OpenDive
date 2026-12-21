@@ -15,6 +15,8 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::VecDeque;
 use uuid::Uuid;
 
 const OPENAI_OAUTH_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
@@ -219,6 +221,9 @@ pub struct LiveSessionStatus {
     pub session_id: Option<String>,
     pub rtt_ms: f64,
     pub last_action: Option<String>,
+    pub recording: bool,
+    pub recording_dir: Option<String>,
+    pub last_recording_dir: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -243,16 +248,51 @@ pub struct AccountStore {
     settings: AppSettings,
 }
 
+#[derive(Clone, Debug)]
+pub struct WebCommand {
+    pub conversation_id: String,
+    pub text: String,
+    pub record: bool,
+}
+
 pub struct SharedAppState {
     pub store: Mutex<AccountStore>,
     pub live: Mutex<LiveSessionStatus>,
     pub panel_url: Mutex<Option<String>>,
+    pub web_commands: Mutex<VecDeque<WebCommand>>,
+    pub agent_chat: Mutex<VecDeque<AgentChatMessage>>,
+    pub logical_session_id: Mutex<String>,
+    pub active_conversation_id: Mutex<Option<String>>,
+    pub agent_history_path: PathBuf,
+    pub web_stop_requested: AtomicBool,
+    pub skill_dir: PathBuf,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentChatMessage {
+    pub id: u64,
+    pub role: String,
+    pub text: String,
+    pub session_id: Option<String>,
+    pub conversation_id: String,
+    pub timestamp_ms: u128,
 }
 
 impl SharedAppState {
     pub fn load_or_init() -> Self {
         let mut store = AccountStore::load_or_init();
         store.bootstrap_default_codex_if_empty();
+        let agent_history_path = store.data_dir().join("agent_sessions.json");
+        let saved: Vec<AgentChatMessage> = fs::read_to_string(&agent_history_path)
+            .ok().and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
+        let logical_session_id = saved.last().map(|message| message.conversation_id.clone())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let skill_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().and_then(Path::parent).map(Path::to_path_buf))
+            .unwrap_or_else(|| store.data_dir().to_path_buf())
+            .join("skills");
+        let _ = fs::create_dir_all(&skill_dir);
         Self {
             store: Mutex::new(store),
             live: Mutex::new(LiveSessionStatus {
@@ -260,7 +300,226 @@ impl SharedAppState {
                 ..Default::default()
             }),
             panel_url: Mutex::new(None),
+            web_commands: Mutex::new(VecDeque::new()),
+            agent_chat: Mutex::new(saved.into_iter().collect()),
+            logical_session_id: Mutex::new(logical_session_id),
+            active_conversation_id: Mutex::new(None),
+            agent_history_path,
+            web_stop_requested: AtomicBool::new(false),
+            skill_dir,
         }
+    }
+
+    pub fn enqueue_web_command(&self, text: String, record: bool) {
+        let conversation_id = self.logical_session_id.lock().map(|id| id.clone()).unwrap_or_default();
+        self.push_agent_message("user", text.clone());
+        if let Ok(mut queue) = self.web_commands.lock() {
+            queue.push_back(WebCommand {
+                conversation_id,
+                text,
+                record,
+            });
+        }
+    }
+
+    pub fn enqueue_web_command_with_skills(
+        &self,
+        text: String,
+        skills: &[String],
+        record: bool,
+    ) -> (Vec<String>, usize) {
+        let mut prefix = String::new();
+        let mut attached = Vec::new();
+        for skill in skills.iter().take(12) {
+            match self.read_skill(skill) {
+                Some(content) => {
+                    prefix.push_str("\n\n<skill name=\"");
+                    prefix.push_str(skill);
+                    prefix.push_str("\">\n");
+                    prefix.push_str(&content);
+                    prefix.push_str("\n</skill>");
+                    attached.push(skill.clone());
+                }
+                None => {
+                    logx::warn(
+                        "SKILL",
+                        &format!(
+                            "Requested skill '{}' not found in {}",
+                            skill,
+                            self.skill_dir.display()
+                        ),
+                    );
+                }
+            }
+        }
+        let prompt = if prefix.is_empty() {
+            text
+        } else {
+            format!(
+                "Use the following selected skills as additional instructions before handling the user's request.\n{}\n\nUser request:\n{}",
+                prefix, text
+            )
+        };
+        let prompt_chars = prompt.chars().count();
+        if !attached.is_empty() {
+            logx::info(
+                "SKILL",
+                &format!(
+                    "Attached {} skill(s): {:?} (total prompt={} chars)",
+                    attached.len(),
+                    attached,
+                    prompt_chars
+                ),
+            );
+        }
+        self.enqueue_web_command(prompt, record);
+        (attached, prompt_chars)
+    }
+
+    pub fn list_skills(&self) -> Vec<String> {
+        fs::read_dir(&self.skill_dir).ok().into_iter().flatten()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "md"))
+            .filter_map(|entry| entry.path().file_stem().and_then(|name| name.to_str()).map(str::to_string))
+            .collect()
+    }
+
+    pub fn read_skill(&self, name: &str) -> Option<String> {
+        if name.is_empty() || name.chars().any(|c| c == '/' || c == '\\' || c == ':') { return None; }
+        fs::read_to_string(self.skill_dir.join(format!("{}.md", name))).ok()
+    }
+
+    pub fn save_skill_markdown(&self, text: &str) -> Option<String> {
+        let body = text.trim();
+        let body = if let Some((_, rest)) = body.split_once("```markdown") {
+            rest.split("```").next().unwrap_or(rest).trim()
+        } else if body.starts_with("```") {
+            body.split_once('\n').map(|(_, rest)| rest.split("```").next().unwrap_or(rest).trim()).unwrap_or(body)
+        } else { body };
+        if !body.starts_with("---") || !body.contains("name:") { return None; }
+        let name = body.lines().find_map(|line| line.trim().strip_prefix("name:"))
+            .map(|name| name.trim().trim_matches('"').trim_matches('\''))
+            .filter(|name| !name.is_empty())
+            .unwrap_or("extracted-skill");
+        let slug: String = name.chars().map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else if c == '-' || c == '_' { c } else { '-' }).collect();
+        let slug = slug.trim_matches('-');
+        if slug.is_empty() { return None; }
+        let _ = fs::create_dir_all(&self.skill_dir);
+        fs::write(self.skill_dir.join(format!("{}.md", slug)), body).ok()?;
+        Some(slug.to_string())
+    }
+
+    pub fn push_agent_message(&self, role: &str, text: String) {
+        let session_id = self.live.lock().ok().and_then(|live| live.session_id.clone());
+        let selected_id = self.logical_session_id.lock().map(|id| id.clone()).unwrap_or_default();
+        let conversation_id = if role == "user" {
+            selected_id
+        } else {
+            self.active_conversation_id.lock().ok().and_then(|id| id.clone()).unwrap_or(selected_id)
+        };
+        self.record_chat(role, text, conversation_id, session_id);
+    }
+
+    pub fn record_chat(&self, role: &str, text: String, conversation_id: String, session_id: Option<String>) {
+        if let Ok(mut chat) = self.agent_chat.lock() {
+            let id = chat.back().map(|item| item.id + 1).unwrap_or(1);
+            chat.push_back(AgentChatMessage {
+                id,
+                role: role.to_string(),
+                text,
+                session_id,
+                conversation_id,
+                timestamp_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis(),
+            });
+            while chat.len() > 300 {
+                chat.pop_front();
+            }
+            let _ = fs::write(&self.agent_history_path, serde_json::to_vec_pretty(&*chat).unwrap_or_default());
+        }
+    }
+
+    pub fn agent_history(&self) -> Vec<AgentChatMessage> {
+        self.agent_chat.lock().map(|chat| chat.iter().cloned().collect()).unwrap_or_default()
+    }
+
+    pub fn bind_pending_agent_messages(&self, session_id: &str) {
+        if let Ok(mut chat) = self.agent_chat.lock() {
+            for item in chat.iter_mut().rev() {
+                if item.role != "user" || item.session_id.is_some() {
+                    break;
+                }
+                item.session_id = Some(session_id.to_string());
+            }
+        }
+    }
+
+    pub fn new_logical_session(&self) -> String {
+        let id = Uuid::new_v4().to_string();
+        if let Ok(mut current) = self.logical_session_id.lock() {
+            *current = id.clone();
+        }
+        id
+    }
+
+    pub fn select_logical_session(&self, id: String) -> bool {
+        let exists = self.agent_history().iter().any(|message| message.conversation_id == id)
+            || self.logical_session_id.lock().map(|current| *current == id).unwrap_or(false);
+        if exists {
+            if let Ok(mut current) = self.logical_session_id.lock() {
+                *current = id;
+            }
+        }
+        exists
+    }
+
+    pub fn take_web_commands(&self) -> Vec<WebCommand> {
+        self.web_commands
+            .lock()
+            .map(|mut queue| queue.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn set_recording_status(&self, active_dir: Option<String>) {
+        if let Ok(mut g) = self.live.lock() {
+            if let Some(dir) = active_dir {
+                g.recording = true;
+                g.recording_dir = Some(dir.clone());
+                g.last_recording_dir = Some(dir);
+            } else {
+                if let Some(prev) = g.recording_dir.take() {
+                    g.last_recording_dir = Some(prev);
+                }
+                g.recording = false;
+            }
+        }
+    }
+
+    pub fn recordings_base_dir(&self, override_dir: Option<&str>) -> PathBuf {
+        if let Some(custom) = override_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            return PathBuf::from(custom);
+        }
+        let store = self.store.lock().unwrap();
+        if let Some(custom) = store
+            .settings()
+            .debug_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return PathBuf::from(custom);
+        }
+        store.data_dir().join("recordings")
+    }
+
+    pub fn request_web_stop(&self) {
+        self.web_stop_requested.store(true, Ordering::SeqCst);
+    }
+
+    pub fn take_web_stop(&self) -> bool {
+        self.web_stop_requested.swap(false, Ordering::SeqCst)
     }
 
     pub fn set_live_status(&self, state: &str, acct: Option<String>, sid: Option<String>) {

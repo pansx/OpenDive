@@ -3,7 +3,7 @@
 //! Uses a strict FIFO ring cursor so audio buffers are never delivered out of chronological order.
 
 use crate::core::logx;
-use crate::core::recorder::SessionRecorder;
+use crate::core::recorder::LiveRecorder;
 use crate::net::rtc::RtcPeer;
 use crate::platform::win32;
 use std::ptr;
@@ -29,7 +29,7 @@ impl MicStreamer {
         rtc: Arc<RtcPeer>,
         mic_enabled: Arc<AtomicBool>,
         mic_level: Arc<AtomicU32>,
-        recorder: Option<Arc<SessionRecorder>>,
+        recorder: LiveRecorder,
     ) -> Self {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_c = stop_flag.clone();
@@ -61,7 +61,7 @@ fn run_wave_in(
     mic_enabled: Arc<AtomicBool>,
     mic_level: Arc<AtomicU32>,
     stop_flag: Arc<AtomicBool>,
-    recorder: Option<Arc<SessionRecorder>>,
+    recorder: LiveRecorder,
 ) {
     unsafe {
         let event = win32::CreateEventW(ptr::null_mut(), 0, 0, ptr::null());
@@ -144,9 +144,7 @@ fn run_wave_in(
                     let rms = compute_rms_norm(samples);
                     smoothed = smoothed * 0.65 + rms * 0.35;
                     mic_level.store(smoothed.to_bits(), Ordering::Relaxed);
-                    if let Some(ref rec) = recorder {
-                        rec.record_audio_pcm(samples, false, rms);
-                    }
+                    recorder.record_audio_pcm(samples, false, rms);
                     if rtc.audio_ready() && rtc.push_audio_pcm16_48k_mono(samples) {
                         pushed_frames += 1;
                         if pushed_frames == 1 {
@@ -158,10 +156,8 @@ fn run_wave_in(
                     }
                 } else {
                     if recorded == CHUNK_BYTES {
-                        if let Some(ref rec) = recorder {
-                            let samples = &bufs[next_idx][..CHUNK_SAMPLES];
-                            rec.record_audio_pcm(samples, true, 0.0);
-                        }
+                        let samples = &bufs[next_idx][..CHUNK_SAMPLES];
+                        recorder.record_audio_pcm(samples, true, 0.0);
                     }
                     smoothed *= 0.8;
                     mic_level.store(smoothed.to_bits(), Ordering::Relaxed);

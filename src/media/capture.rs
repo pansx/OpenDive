@@ -1,7 +1,7 @@
 //! High-performance live screen/window capture + persistent ffmpeg Annex-B H.264 pipeline.
 
 use crate::core::logx;
-use crate::core::recorder::SessionRecorder;
+use crate::core::recorder::LiveRecorder;
 use crate::net::rtc::RtcPeer;
 use crate::platform::win32;
 use std::io::{Read, Write};
@@ -343,7 +343,7 @@ impl CapturePipeline {
         target_hwnd: Option<win32::HWND>,
         cursor_xy: Option<(Arc<AtomicI32>, Arc<AtomicI32>)>,
         force_keyframe: Arc<AtomicBool>,
-        recorder: Option<Arc<SessionRecorder>>,
+        recorder: LiveRecorder,
     ) -> Result<Self, String> {
         let ffmpeg = find_ffmpeg()?;
         logx::info(
@@ -527,7 +527,7 @@ impl CapturePipeline {
                             if !is_idr {
                                 if let Some((ref lhdr, ref lbody)) = last_idr {
                                     rtc.push_video(lhdr, lbody, width, height, true);
-                                    if let Some(ref rec) = recorder {
+                                    if let Some(rec) = recorder.current() {
                                         rec.record_video_au(lhdr, lbody, width, height, true, true);
                                     }
                                     kp.fetch_add(1, Ordering::Relaxed);
@@ -537,7 +537,14 @@ impl CapturePipeline {
                             }
                         }
                         rtc.push_video(&hdr, &body, width, height, is_idr);
-                        if let Some(ref rec) = recorder {
+                        if let Some(rec) = recorder.current() {
+                            // If a fresh recording started mid-stream on a P-frame, seed it with the
+                            // latest SPS/PPS+IDR first so the local H.264/MP4 is decodable from frame 1.
+                            if rec.current_video_frame_idx() == 0 && !is_idr {
+                                if let Some((ref lhdr, ref lbody)) = last_idr {
+                                    rec.record_video_au(lhdr, lbody, width, height, true, true);
+                                }
+                            }
                             rec.record_video_au(&hdr, &body, width, height, is_idr, false);
                         }
                         fp.fetch_add(1, Ordering::Relaxed);

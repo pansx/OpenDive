@@ -498,9 +498,39 @@ impl CommandExecutor {
             }
         } else {
             let (sx, sy) = self.frame_to_screen(nx, ny);
-            unsafe {
-                let _ = win32::SetCursorPos(sx, sy);
+            let vx = unsafe { win32::GetSystemMetrics(win32::SM_XVIRTUALSCREEN) };
+            let vy = unsafe { win32::GetSystemMetrics(win32::SM_YVIRTUALSCREEN) };
+            let vw = unsafe { win32::GetSystemMetrics(win32::SM_CXVIRTUALSCREEN).max(1) };
+            let vh = unsafe { win32::GetSystemMetrics(win32::SM_CYVIRTUALSCREEN).max(1) };
+            let ax = (((sx - vx) as i64 * 65535) / (vw - 1).max(1) as i64)
+                .clamp(0, 65535) as i32;
+            let ay = (((sy - vy) as i64 * 65535) / (vh - 1).max(1) as i64)
+                .clamp(0, 65535) as i32;
+            let mut flags = win32::MOUSEEVENTF_MOVE
+                | win32::MOUSEEVENTF_ABSOLUTE
+                | win32::MOUSEEVENTF_VIRTUALDESK;
+            if self.held_buttons.contains("left") {
+                flags |= win32::MOUSEEVENTF_LEFTDOWN;
             }
+            if self.held_buttons.contains("right") {
+                flags |= win32::MOUSEEVENTF_RIGHTDOWN;
+            }
+            if self.held_buttons.contains("middle") {
+                flags |= win32::MOUSEEVENTF_MIDDLEDOWN;
+            }
+            send_inputs(&[win32::INPUT {
+                r#type: win32::INPUT_MOUSE,
+                u: win32::INPUT_UNION {
+                    mi: win32::MOUSEINPUT {
+                        dx: ax,
+                        dy: ay,
+                        mouseData: 0,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            }]);
         }
     }
 
@@ -734,15 +764,20 @@ impl CommandExecutor {
             return;
         }
         let mut flags = if key_up { win32::KEYEVENTF_KEYUP } else { 0 };
-        if is_extended_vk(vk) {
+        let scan = unsafe { win32::MapVirtualKeyW(vk as u32, 4) };
+        let use_scan = scan != 0 && scan >> 8 != 0xE1;
+        if use_scan {
+            flags |= win32::KEYEVENTF_SCANCODE;
+        }
+        if scan >> 8 == 0xE0 || (!use_scan && is_extended_vk(vk)) {
             flags |= win32::KEYEVENTF_EXTENDEDKEY;
         }
         send_inputs(&[win32::INPUT {
             r#type: win32::INPUT_KEYBOARD,
             u: win32::INPUT_UNION {
                 ki: win32::KEYBDINPUT {
-                    wVk: vk,
-                    wScan: 0,
+                    wVk: if use_scan { 0 } else { vk },
+                    wScan: if use_scan { (scan & 0xff) as u16 } else { 0 },
                     dwFlags: flags,
                     time: 0,
                     dwExtraInfo: 0,

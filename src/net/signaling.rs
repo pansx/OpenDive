@@ -47,7 +47,6 @@ pub fn build_route_plan(proxy_override: Option<&str>) -> Vec<RoutePlan> {
         return vec![
             ("override:proxy", Some(url.clone()), 4.0, 12, false),
             ("override:proxy-h1", Some(url), 5.0, 15, true),
-            ("direct-v4-fallback", None, 4.0, 10, false),
         ];
     }
 

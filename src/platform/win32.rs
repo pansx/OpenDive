@@ -71,6 +71,7 @@ pub const MOUSEEVENTF_ABSOLUTE: DWORD = 0x8000;
 pub const KEYEVENTF_EXTENDEDKEY: DWORD = 0x0001;
 pub const KEYEVENTF_KEYUP: DWORD = 0x0002;
 pub const KEYEVENTF_UNICODE: DWORD = 0x0004;
+pub const KEYEVENTF_SCANCODE: DWORD = 0x0008;
 
 // Window styles & messages
 pub const WS_POPUP: DWORD = 0x8000_0000;
@@ -340,6 +341,7 @@ pub const INVALID_HANDLE_VALUE: HANDLE = (-1isize) as HANDLE;
 
 #[link(name = "user32")]
 extern "system" {
+    pub fn MapVirtualKeyW(uCode: UINT, uMapType: UINT) -> UINT;
     pub fn GetSystemMetrics(nIndex: i32) -> i32;
     pub fn GetDC(hWnd: HWND) -> HDC;
     pub fn ReleaseDC(hWnd: HWND, hDC: HDC) -> i32;

@@ -258,6 +258,10 @@ impl AppState {
     }
 
     fn start_session(&mut self, prompt: String) {
+        self.start_session_with_record(prompt, None);
+    }
+
+    fn start_session_with_record(&mut self, prompt: String, record_override: Option<bool>) {
         self.stop_session_internal();
         self.last_prompt = prompt.clone();
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -282,6 +286,7 @@ impl AppState {
             proxy_override: settings.proxy_override,
             debug_mode: self.opts.debug_mode || settings.debug_mode,
             debug_dir: self.opts.debug_dir.clone().or(settings.debug_dir),
+            record_override,
             idle_continue_secs: settings.idle_continue_secs,
             idle_stop_secs: settings.idle_stop_secs,
         };
@@ -439,6 +444,74 @@ impl AppState {
     }
 
     fn poll_events(&mut self) {
+        if self.shared.take_web_stop() && self.is_active() {
+            if let Some(session) = &self.session {
+                session.stop();
+            }
+        }
+        for cmd in self.shared.take_web_commands() {
+            let conversation_id = cmd.conversation_id;
+            let text = cmd.text;
+            let record = cmd.record;
+            let active_matches = self.shared.active_conversation_id.lock()
+                .map(|active| active.as_deref() == Some(conversation_id.as_str())).unwrap_or(false);
+            if self.is_active() && active_matches {
+                if let Some(session) = &self.session {
+                    if session.steer_with_record(text.clone(), record) {
+                        logx::info(
+                            "WEB",
+                            &format!(
+                                "Agent message sent to active session ({} chars, record={})",
+                                text.chars().count(),
+                                record
+                            ),
+                        );
+                    }
+                }
+            } else {
+                if self.is_active() {
+                    self.stop_session_internal();
+                }
+                if let Ok(mut active) = self.shared.active_conversation_id.lock() {
+                    *active = Some(conversation_id.clone());
+                }
+                logx::info(
+                    "WEB",
+                    &format!(
+                        "Starting agent session from WebUI ({} chars, record={})",
+                        text.chars().count(),
+                        record
+                    ),
+                );
+                let history = self.shared.agent_history();
+                let session_history: Vec<_> = history
+                    .iter()
+                    .filter(|item| item.conversation_id == conversation_id && item.role != "recording")
+                    .collect();
+                let prior: Vec<String> = session_history.iter()
+                    .take(session_history.len().saturating_sub(1))
+                    .rev()
+                    .take(40)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .map(|item| {
+                        let speaker = match item.role.as_str() {
+                            "user" | "auto" => "User",
+                            "system" => "System",
+                            _ => "Agent",
+                        };
+                        format!("{}: {}", speaker, item.text)
+                    })
+                    .collect();
+                let prompt = if prior.is_empty() {
+                    text
+                } else {
+                    format!("Continue this same conversation and task. Treat the transcript below as the context of the current logical session.\n\n{}\n\nLatest user message: {}", prior.join("\n"), text)
+                };
+                self.start_session_with_record(prompt, if record { Some(true) } else { None });
+            }
+        }
         let mut drained = Vec::new();
         if let Some(rx) = &mut self.ui_rx {
             while let Ok(ev) = rx.try_recv() {
@@ -451,7 +524,8 @@ impl AppState {
                     self.phase = UiPhase::Connecting(msg);
                     self.dirty = true;
                 }
-                UiEvent::Live { status, .. } => {
+                UiEvent::Live { status, session_id } => {
+                    self.shared.bind_pending_agent_messages(&session_id);
                     self.phase = UiPhase::Live {
                         status,
                         action: String::new(),
@@ -461,6 +535,7 @@ impl AppState {
                     self.dirty = true;
                 }
                 UiEvent::ActionUpdate(act) => {
+                    self.shared.push_agent_message("agent", format!("执行：{act}"));
                     if let UiPhase::Live {
                         action, ai_message, ..
                     } = &mut self.phase
@@ -472,7 +547,22 @@ impl AppState {
                         self.dirty = true;
                     }
                 }
+                UiEvent::AutoContinue {
+                    count,
+                    text,
+                    reason,
+                } => {
+                    self.shared.push_agent_message(
+                        "auto",
+                        format!("{}（自动继续 #{} · {}）", text, count, reason),
+                    );
+                    if let UiPhase::Live { action, .. } = &mut self.phase {
+                        *action = format!("Auto-continue #{}", count);
+                        self.dirty = true;
+                    }
+                }
                 UiEvent::AiMessage(msg) => {
+                    self.shared.push_agent_message("agent", msg.clone());
                     if let UiPhase::Live { ai_message, .. } = &mut self.phase {
                         *ai_message = msg.clone();
                         self.dirty = true;
@@ -498,12 +588,17 @@ impl AppState {
                     }
                 }
                 UiEvent::Finished(msg) => {
+                    if !matches!(msg.as_str(), "" | "Done" | "Stopped" | "Disconnected" | "Cancelled") {
+                        self.shared.push_agent_message("system", msg.clone());
+                    }
                     self.session = None;
                     self.ui_rx = None;
                     self.phase = UiPhase::Finished(msg);
                     self.dirty = true;
                 }
                 UiEvent::Error(msg) => {
+                    self.shared
+                        .push_agent_message("system", format!("错误：{}", msg));
                     self.session = None;
                     self.ui_rx = None;
                     self.phase = UiPhase::Error(msg);
