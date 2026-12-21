@@ -50,6 +50,65 @@ pub struct ScreenGeometry {
     pub height: i32,
 }
 
+/// Snapshot of a captured BGR24 desktop/window frame shared with vision APIs.
+#[derive(Clone)]
+pub struct CapturedFrame {
+    pub bgr: Vec<u8>,
+    pub width: i32,
+    pub height: i32,
+    pub stride: usize,
+    pub screen_origin_x: i32,
+    pub screen_origin_y: i32,
+    pub screen_w: i32,
+    pub screen_h: i32,
+    pub captured_at_ms: u128,
+    pub source: &'static str,
+}
+
+impl CapturedFrame {
+    pub fn age_ms(&self) -> u128 {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        now.saturating_sub(self.captured_at_ms)
+    }
+}
+
+/// Capture a single clean desktop frame (no synthetic yellow crosshair) on demand.
+/// Pass `width <= 0 || height <= 0` to capture at the primary monitor's native resolution.
+pub fn capture_desktop_frame(width: i32, height: i32) -> Result<CapturedFrame, String> {
+    let geo = primary_monitor_geometry();
+    let dst_w = if width > 0 { width } else { geo.width };
+    let dst_h = if height > 0 { height } else { geo.height };
+    let mut cap = Capturer::new(
+        geo.origin_x,
+        geo.origin_y,
+        geo.width,
+        geo.height,
+        dst_w,
+        dst_h,
+        None,
+    )?;
+    let bgr = cap.grab_bgr24_raw(false, None)?.to_vec();
+    let captured_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    Ok(CapturedFrame {
+        bgr,
+        width: dst_w,
+        height: dst_h,
+        stride: cap.stride,
+        screen_origin_x: geo.origin_x,
+        screen_origin_y: geo.origin_y,
+        screen_w: geo.width,
+        screen_h: geo.height,
+        captured_at_ms,
+        source: "screenshot",
+    })
+}
+
 pub fn primary_monitor_geometry() -> ScreenGeometry {
     unsafe {
         let w = win32::GetSystemMetrics(win32::SM_CXSCREEN).max(1);
@@ -140,7 +199,11 @@ impl Capturer {
         }
     }
 
-    fn grab_bgr24(&mut self, cursor_override: Option<(i32, i32)>) -> Result<&[u8], String> {
+    fn grab_bgr24_raw(
+        &mut self,
+        draw_cursor: bool,
+        cursor_override: Option<(i32, i32)>,
+    ) -> Result<&[u8], String> {
         unsafe {
             let need_scale = self.src_w != self.dst_w || self.src_h != self.dst_h;
             let (read_dc, read_bmp, old_bmp) = if let Some(hwnd) = self.target_hwnd {
@@ -215,6 +278,15 @@ impl Capturer {
                 return Err("Win32 GetDIBits returned 0".to_string());
             }
 
+            if draw_cursor {
+                self.draw_cursor_crosshair(cursor_override);
+            }
+            Ok(&self.buf)
+        }
+    }
+
+    fn draw_cursor_crosshair(&mut self, cursor_override: Option<(i32, i32)>) {
+        unsafe {
             // Draw crisp yellow cursor crosshair so model sees exact pointer feedback
             let (cx, cy) = if let Some((ox, oy)) = cursor_override {
                 (ox, oy)
@@ -252,7 +324,6 @@ impl Capturer {
                     }
                 }
             }
-            Ok(&self.buf)
         }
     }
 }
@@ -344,6 +415,7 @@ impl CapturePipeline {
         cursor_xy: Option<(Arc<AtomicI32>, Arc<AtomicI32>)>,
         force_keyframe: Arc<AtomicBool>,
         recorder: LiveRecorder,
+        shared_latest_frame: Option<Arc<Mutex<Option<Arc<CapturedFrame>>>>>,
     ) -> Result<Self, String> {
         let ffmpeg = find_ffmpeg()?;
         logx::info(
@@ -454,8 +526,32 @@ impl CapturePipeline {
                 let cxy = cursor_xy
                     .as_ref()
                     .map(|(ax, ay)| (ax.load(Ordering::Relaxed), ay.load(Ordering::Relaxed)));
-                match capturer.grab_bgr24(cxy) {
-                    Ok(bgr) => {
+                match capturer.grab_bgr24_raw(false, cxy) {
+                    Ok(_) => {
+                        // Publish clean BGR24 frame (without synthetic yellow crosshair) to vision APIs
+                        if let Some(ref slot) = shared_latest_frame {
+                            let snap = Arc::new(CapturedFrame {
+                                bgr: capturer.buf.clone(),
+                                width,
+                                height,
+                                stride: capturer.stride,
+                                screen_origin_x: src_origin_x,
+                                screen_origin_y: src_origin_y,
+                                screen_w: src_w,
+                                screen_h: src_h,
+                                captured_at_ms: std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_millis(),
+                                source: "live_stream",
+                            });
+                            if let Ok(mut g) = slot.lock() {
+                                *g = Some(snap);
+                            }
+                        }
+                        // Now overlay yellow crosshair for Skydive video stream
+                        capturer.draw_cursor_crosshair(cxy);
+                        let bgr = &capturer.buf;
                         if first {
                             first = false;
                             let sample_sum: u64 = bgr.iter().step_by(997).map(|&b| b as u64).sum();
@@ -640,9 +736,8 @@ pub fn save_bgra_composited_png(
     save_bgr24_png_uncompressed(path, &bgr, w, h)
 }
 
-/// Zero-dependency PNG writer (uncompressed zlib stored blocks, instant & exact).
-fn save_bgr24_png_uncompressed(path: &str, bgr: &[u8], w: usize, h: usize) -> Result<(), String> {
-    let stride = (w * 3).div_ceil(4) * 4;
+/// Zero-dependency PNG encoder (uncompressed zlib stored blocks, instant & exact).
+pub fn encode_bgr24_png_bytes(bgr: &[u8], w: usize, h: usize, stride: usize) -> Vec<u8> {
     let mut raw = Vec::with_capacity(h * (1 + w * 3));
     for y in 0..h {
         raw.push(0); // filter type 0
@@ -680,7 +775,13 @@ fn save_bgr24_png_uncompressed(path: &str, bgr: &[u8], w: usize, h: usize) -> Re
     write_png_chunk(&mut png, b"IHDR", &ihdr);
     write_png_chunk(&mut png, b"IDAT", &zlib);
     write_png_chunk(&mut png, b"IEND", &[]);
+    png
+}
 
+/// Zero-dependency PNG writer (uncompressed zlib stored blocks, instant & exact).
+fn save_bgr24_png_uncompressed(path: &str, bgr: &[u8], w: usize, h: usize) -> Result<(), String> {
+    let stride = (w * 3).div_ceil(4) * 4;
+    let png = encode_bgr24_png_bytes(bgr, w, h, stride);
     std::fs::write(path, png).map_err(|e| format!("Failed writing PNG {}: {}", path, e))
 }
 

@@ -2,10 +2,15 @@
 //! Provides CPA-style credential import, multi-account pool management, live quota checks,
 //! OAuth refresh, runtime settings, and redacted log inspection.
 
+mod ws;
+
 use crate::core::accounts::{check_wham_usage, refresh_oauth_token, AppSettings, SharedAppState};
 use crate::core::logx;
+use crate::core::vision::{self, Point, Roi};
+use crate::media::capture::encode_bgr24_png_bytes;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -66,9 +71,12 @@ pub fn open_in_browser(url: &str) {
 struct HttpRequest {
     method: String,
     path: String,
+    query: String,
     host: Option<String>,
     origin: Option<String>,
     range: Option<String>,
+    upgrade: Option<String>,
+    sec_websocket_key: Option<String>,
     body: Vec<u8>,
 }
 
@@ -101,16 +109,17 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, ()> {
     let mut parts = req_line.split_whitespace();
     let method = parts.next().ok_or(())?.to_string();
     let raw_target = parts.next().ok_or(())?;
-    let path = raw_target
-        .split('?')
-        .next()
-        .unwrap_or(raw_target)
-        .to_string();
+    let (path, query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (raw_target.to_string(), String::new()),
+    };
 
     let mut content_len = 0usize;
     let mut host = None;
     let mut origin = None;
     let mut range = None;
+    let mut upgrade = None;
+    let mut sec_websocket_key = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let kl = k.trim().to_ascii_lowercase();
@@ -120,6 +129,8 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, ()> {
                 "host" => host = Some(val.to_string()),
                 "origin" => origin = Some(val.to_string()),
                 "range" => range = Some(val.to_string()),
+                "upgrade" => upgrade = Some(val.to_string()),
+                "sec-websocket-key" => sec_websocket_key = Some(val.to_string()),
                 _ => {}
             }
         }
@@ -149,9 +160,12 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, ()> {
     Ok(HttpRequest {
         method,
         path,
+        query,
         host,
         origin,
         range,
+        upgrade,
+        sec_websocket_key,
         body,
     })
 }
@@ -300,6 +314,26 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedAppState>) ->
         return Ok(());
     }
 
+    if req.method == "GET" && req.path == "/ws" {
+        let is_ws = req
+            .upgrade
+            .as_deref()
+            .map(|u| u.eq_ignore_ascii_case("websocket"))
+            .unwrap_or(false);
+        if is_ws {
+            if let Some(ref key) = req.sec_websocket_key {
+                return ws::handle_websocket(stream, state, key).await;
+            }
+        }
+        write_json(
+            &mut stream,
+            400,
+            &json!({ "error": "Expected WebSocket Upgrade headers (Upgrade: websocket, Sec-WebSocket-Key)" }),
+        )
+        .await;
+        return Ok(());
+    }
+
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") | ("GET", "/management.html") | ("GET", "/index.html") => {
             write_response(
@@ -329,6 +363,98 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedAppState>) ->
             }
             Ok(_) => write_json(&mut stream, 400, &json!({ "error": "Message must contain 1 to 4000 characters" })).await,
             Err(e) => write_json(&mut stream, 400, &json!({ "error": format!("Invalid message: {}", e) })).await,
+        },
+        ("GET", "/api/vision/frame") => {
+            let q = parse_query(&req.query);
+            let want_json = q
+                .get("format")
+                .map(|f| f.eq_ignore_ascii_case("json") || f.eq_ignore_ascii_case("base64"))
+                .unwrap_or(false);
+            let params = query_to_vision_params(&q);
+            if want_json {
+                match exec_vision_frame(&state, &params).await {
+                    Ok(v) => write_json(&mut stream, 200, &v).await,
+                    Err((code, msg)) => write_json(&mut stream, code, &json!({ "error": msg })).await,
+                }
+            } else {
+                match exec_vision_frame_png_bytes(&state, &params).await {
+                    Ok(png) => {
+                        write_response(&mut stream, 200, "OK", "image/png", &png).await;
+                    }
+                    Err((code, msg)) => write_json(&mut stream, code, &json!({ "error": msg })).await,
+                }
+            }
+        }
+        ("POST", "/api/vision/frame") => {
+            let params: Value = if req.body.is_empty() {
+                json!({})
+            } else {
+                serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}))
+            };
+            match exec_vision_frame(&state, &params).await {
+                Ok(v) => write_json(&mut stream, 200, &v).await,
+                Err((code, msg)) => write_json(&mut stream, code, &json!({ "error": msg })).await,
+            }
+        }
+        ("GET", "/api/vision/pixel") => {
+            let q = parse_query(&req.query);
+            let params = query_to_vision_params(&q);
+            match exec_vision_pixel(&state, &params).await {
+                Ok(v) => write_json(&mut stream, 200, &v).await,
+                Err((code, msg)) => write_json(&mut stream, code, &json!({ "error": msg })).await,
+            }
+        }
+        ("POST", "/api/vision/pixel") => {
+            match serde_json::from_slice::<Value>(&req.body) {
+                Ok(params) => match exec_vision_pixel(&state, &params).await {
+                    Ok(v) => write_json(&mut stream, 200, &v).await,
+                    Err((code, msg)) => write_json(&mut stream, code, &json!({ "error": msg })).await,
+                },
+                Err(e) => write_json(&mut stream, 400, &json!({ "error": format!("Invalid JSON: {}", e) })).await,
+            }
+        }
+        ("POST", "/api/vision/find_color") => {
+            match serde_json::from_slice::<Value>(&req.body) {
+                Ok(params) => match exec_vision_find_color(&state, &params).await {
+                    Ok(v) => write_json(&mut stream, 200, &v).await,
+                    Err((code, msg)) => write_json(&mut stream, code, &json!({ "error": msg })).await,
+                },
+                Err(e) => write_json(&mut stream, 400, &json!({ "error": format!("Invalid JSON: {}", e) })).await,
+            }
+        }
+        ("POST", "/api/vision/ocr") => {
+            let params: Value = if req.body.is_empty() {
+                json!({})
+            } else {
+                match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        write_json(&mut stream, 400, &json!({ "error": format!("Invalid JSON: {}", e) })).await;
+                        return Ok(());
+                    }
+                }
+            };
+            match exec_vision_ocr(&state, &params).await {
+                Ok(v) => write_json(&mut stream, 200, &v).await,
+                Err((code, msg)) => write_json(&mut stream, code, &json!({ "error": msg })).await,
+            }
+        }
+        ("POST", "/api/input/exec") => {
+            match serde_json::from_slice::<Value>(&req.body) {
+                Ok(params) => match exec_input_commands(&state, &params).await {
+                    Ok(v) => write_json(&mut stream, 200, &v).await,
+                    Err((code, msg)) => write_json(&mut stream, code, &json!({ "error": msg })).await,
+                },
+                Err(e) => write_json(&mut stream, 400, &json!({ "error": format!("Invalid JSON: {}", e) })).await,
+            }
+        }
+        ("POST", "/api/input/release") => match exec_input_release(&state).await {
+            Ok(v) => write_json(&mut stream, 200, &v).await,
+            Err((code, msg)) => write_json(&mut stream, code, &json!({ "error": msg })).await,
+        },
+        ("GET", "/api/input/state") => match exec_input_state(&state).await {
+            Ok(v) => write_json(&mut stream, 200, &v).await,
+            Err((code, msg)) => write_json(&mut stream, code, &json!({ "error": msg })).await,
         },
         ("GET", "/api/recordings") => {
             let payload = list_local_recordings(&state);
@@ -637,6 +763,498 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedAppState>) ->
     Ok(())
 }
 
+fn parse_query(q: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in q.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        map.insert(percent_decode(k), percent_decode(v));
+    }
+    map
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex_str, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_to_vision_params(q: &HashMap<String, String>) -> Value {
+    let mut obj = serde_json::Map::new();
+    if let Some(v) = q.get("fresh") {
+        obj.insert(
+            "fresh".to_string(),
+            json!(matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes")),
+        );
+    }
+    if let Some(v) = q.get("coord_space") {
+        obj.insert("coord_space".to_string(), json!(v));
+    }
+    if let Some(v) = q.get("width").and_then(|s| s.parse::<i32>().ok()) {
+        obj.insert("width".to_string(), json!(v));
+    }
+    if let Some(v) = q.get("height").and_then(|s| s.parse::<i32>().ok()) {
+        obj.insert("height".to_string(), json!(v));
+    }
+    if let Some(v) = q.get("x").and_then(|s| s.parse::<i32>().ok()) {
+        obj.insert("x".to_string(), json!(v));
+    }
+    if let Some(v) = q.get("y").and_then(|s| s.parse::<i32>().ok()) {
+        obj.insert("y".to_string(), json!(v));
+    }
+    if let Some(v) = q.get("save_path") {
+        obj.insert("save_path".to_string(), json!(v));
+    }
+    if let Some(roi_s) = q.get("roi") {
+        let nums: Vec<i32> = roi_s
+            .split(',')
+            .filter_map(|p| p.trim().parse::<i32>().ok())
+            .collect();
+        if nums.len() == 4 {
+            obj.insert(
+                "roi".to_string(),
+                json!({ "x": nums[0], "y": nums[1], "w": nums[2], "h": nums[3] }),
+            );
+        }
+    }
+    Value::Object(obj)
+}
+
+fn parse_roi_param(params: &Value) -> Option<Roi> {
+    let r = params.get("roi")?;
+    if let Some(obj) = r.as_object() {
+        let x = obj.get("x")?.as_f64()?.round() as i32;
+        let y = obj.get("y")?.as_f64()?.round() as i32;
+        let w = obj.get("w").or_else(|| obj.get("width"))?.as_f64()?.round() as i32;
+        let h = obj.get("h").or_else(|| obj.get("height"))?.as_f64()?.round() as i32;
+        return Some(Roi { x, y, w, h });
+    }
+    if let Some(arr) = r.as_array() {
+        if arr.len() == 4 {
+            return Some(Roi {
+                x: arr[0].as_f64()?.round() as i32,
+                y: arr[1].as_f64()?.round() as i32,
+                w: arr[2].as_f64()?.round() as i32,
+                h: arr[3].as_f64()?.round() as i32,
+            });
+        }
+    }
+    None
+}
+
+async fn exec_vision_frame_png_bytes(
+    state: &Arc<SharedAppState>,
+    params: &Value,
+) -> Result<Vec<u8>, (u16, String)> {
+    let latest = state.latest_frame.clone();
+    let fresh = params.get("fresh").and_then(Value::as_bool).unwrap_or(false);
+    let coord_space = params
+        .get("coord_space")
+        .and_then(Value::as_str)
+        .unwrap_or("frame")
+        .to_string();
+    let req_w = params.get("width").and_then(Value::as_i64).map(|v| v as i32);
+    let req_h = params.get("height").and_then(Value::as_i64).map(|v| v as i32);
+    let roi = parse_roi_param(params);
+    let save_path = params
+        .get("save_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    tokio::task::spawn_blocking(move || {
+        let frame = vision::acquire_frame(&latest, fresh, &coord_space, req_w, req_h)
+            .map_err(|e| (500u16, e))?;
+        let png = if let Some(r) = roi {
+            let (cropped, rect, stride) =
+                vision::crop_bgr24(&frame, Some(r)).map_err(|e| (400u16, e))?;
+            encode_bgr24_png_bytes(&cropped, rect.w as usize, rect.h as usize, stride)
+        } else {
+            encode_bgr24_png_bytes(
+                &frame.bgr,
+                frame.width as usize,
+                frame.height as usize,
+                frame.stride,
+            )
+        };
+        if let Some(path) = save_path {
+            if let Some(parent) = std::path::Path::new(&path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            std::fs::write(&path, &png)
+                .map_err(|e| (500u16, format!("Failed saving PNG to {}: {}", path, e)))?;
+        }
+        Ok(png)
+    })
+    .await
+    .map_err(|e| (500u16, format!("Frame task failed: {}", e)))?
+}
+
+pub(super) async fn exec_vision_frame(
+    state: &Arc<SharedAppState>,
+    params: &Value,
+) -> Result<Value, (u16, String)> {
+    let latest = state.latest_frame.clone();
+    let recording = state.live.lock().map(|g| g.recording).unwrap_or(false);
+    let fresh = params.get("fresh").and_then(Value::as_bool).unwrap_or(false);
+    let coord_space = params
+        .get("coord_space")
+        .and_then(Value::as_str)
+        .unwrap_or("frame")
+        .to_string();
+    let req_w = params.get("width").and_then(Value::as_i64).map(|v| v as i32);
+    let req_h = params.get("height").and_then(Value::as_i64).map(|v| v as i32);
+    let roi = parse_roi_param(params);
+    let include_image = params
+        .get("include_image")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let save_path = params
+        .get("save_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    tokio::task::spawn_blocking(move || {
+        let frame = vision::acquire_frame(&latest, fresh, &coord_space, req_w, req_h)
+            .map_err(|e| (500u16, e))?;
+        let (out_w, out_h, used_roi, png) = if let Some(r) = roi {
+            let (cropped, rect, stride) =
+                vision::crop_bgr24(&frame, Some(r)).map_err(|e| (400u16, e))?;
+            let bytes = encode_bgr24_png_bytes(&cropped, rect.w as usize, rect.h as usize, stride);
+            (rect.w, rect.h, Some(rect), bytes)
+        } else {
+            let bytes = encode_bgr24_png_bytes(
+                &frame.bgr,
+                frame.width as usize,
+                frame.height as usize,
+                frame.stride,
+            );
+            (frame.width, frame.height, None, bytes)
+        };
+
+        let mut saved_path: Option<String> = None;
+        if let Some(path) = save_path {
+            if let Some(parent) = std::path::Path::new(&path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            std::fs::write(&path, &png)
+                .map_err(|e| (500u16, format!("Failed saving PNG to {}: {}", path, e)))?;
+            saved_path = Some(path);
+        }
+
+        let png_base64 = if include_image {
+            Some(vision::base64_encode(&png))
+        } else {
+            None
+        };
+        Ok(json!({
+            "source": frame.source,
+            "recording": recording,
+            "width": out_w,
+            "height": out_h,
+            "frame_width": frame.width,
+            "frame_height": frame.height,
+            "screen_width": frame.screen_w,
+            "screen_height": frame.screen_h,
+            "roi": used_roi,
+            "captured_at_ms": frame.captured_at_ms,
+            "age_ms": frame.age_ms(),
+            "png_bytes": png.len(),
+            "saved_path": saved_path,
+            "png_base64": png_base64,
+        }))
+    })
+    .await
+    .map_err(|e| (500u16, format!("Frame task failed: {}", e)))?
+}
+
+pub(super) async fn exec_vision_pixel(
+    state: &Arc<SharedAppState>,
+    params: &Value,
+) -> Result<Value, (u16, String)> {
+    let mut points: Vec<Point> = Vec::new();
+    if let Some(arr) = params.get("points").and_then(Value::as_array) {
+        for item in arr.iter().take(256) {
+            if let (Some(x), Some(y)) = (
+                item.get("x").and_then(Value::as_f64),
+                item.get("y").and_then(Value::as_f64),
+            ) {
+                points.push(Point {
+                    x: x.round() as i32,
+                    y: y.round() as i32,
+                });
+            } else if let Some(pair) = item.as_array() {
+                if pair.len() == 2 {
+                    if let (Some(x), Some(y)) = (pair[0].as_f64(), pair[1].as_f64()) {
+                        points.push(Point {
+                            x: x.round() as i32,
+                            y: y.round() as i32,
+                        });
+                    }
+                }
+            }
+        }
+    } else if let (Some(x), Some(y)) = (
+        params.get("x").and_then(Value::as_f64),
+        params.get("y").and_then(Value::as_f64),
+    ) {
+        points.push(Point {
+            x: x.round() as i32,
+            y: y.round() as i32,
+        });
+    }
+    if points.is_empty() {
+        return Err((400, "Provide {x, y} or {points: [{x, y}, ...]}".to_string()));
+    }
+
+    let latest = state.latest_frame.clone();
+    let fresh = params.get("fresh").and_then(Value::as_bool).unwrap_or(false);
+    let coord_space = params
+        .get("coord_space")
+        .and_then(Value::as_str)
+        .unwrap_or("frame")
+        .to_string();
+
+    tokio::task::spawn_blocking(move || {
+        let frame = vision::acquire_frame(&latest, fresh, &coord_space, None, None)
+            .map_err(|e| (500u16, e))?;
+        let sampled = vision::sample_pixels(&frame, &points);
+        let first = sampled.first().cloned();
+        Ok(json!({
+            "source": frame.source,
+            "width": frame.width,
+            "height": frame.height,
+            "screen_width": frame.screen_w,
+            "screen_height": frame.screen_h,
+            "captured_at_ms": frame.captured_at_ms,
+            "pixel": first,
+            "pixels": sampled,
+        }))
+    })
+    .await
+    .map_err(|e| (500u16, format!("Pixel task failed: {}", e)))?
+}
+
+pub(super) async fn exec_vision_find_color(
+    state: &Arc<SharedAppState>,
+    params: &Value,
+) -> Result<Value, (u16, String)> {
+    let target = if let Some(hex) = params.get("color").and_then(Value::as_str) {
+        vision::parse_hex_color(hex)
+            .ok_or_else(|| (400u16, format!("Invalid hex color '{}'", hex)))?
+    } else if let (Some(r), Some(g), Some(b)) = (
+        params.get("r").and_then(Value::as_u64),
+        params.get("g").and_then(Value::as_u64),
+        params.get("b").and_then(Value::as_u64),
+    ) {
+        (r.min(255) as u8, g.min(255) as u8, b.min(255) as u8)
+    } else {
+        return Err((
+            400,
+            "Provide color: \"#RRGGBB\" or numeric {r, g, b}".to_string(),
+        ));
+    };
+
+    let tolerance = params
+        .get("tolerance")
+        .and_then(Value::as_u64)
+        .unwrap_or(16)
+        .min(255) as u8;
+    let step = params
+        .get("step")
+        .and_then(Value::as_i64)
+        .unwrap_or(1)
+        .clamp(1, 32) as i32;
+    let limit = params
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(20)
+        .min(200) as usize;
+    let roi = parse_roi_param(params);
+    let fresh = params.get("fresh").and_then(Value::as_bool).unwrap_or(false);
+    let coord_space = params
+        .get("coord_space")
+        .and_then(Value::as_str)
+        .unwrap_or("frame")
+        .to_string();
+    let latest = state.latest_frame.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let frame = vision::acquire_frame(&latest, fresh, &coord_space, None, None)
+            .map_err(|e| (500u16, e))?;
+        let mut res = vision::find_color_in_frame(&frame, target, tolerance, roi, step, limit);
+        if let Some(obj) = res.as_object_mut() {
+            obj.insert("source".to_string(), json!(frame.source));
+            obj.insert("width".to_string(), json!(frame.width));
+            obj.insert("height".to_string(), json!(frame.height));
+            obj.insert("captured_at_ms".to_string(), json!(frame.captured_at_ms));
+        }
+        Ok(res)
+    })
+    .await
+    .map_err(|e| (500u16, format!("Find color task failed: {}", e)))?
+}
+
+pub(super) async fn exec_vision_ocr(
+    state: &Arc<SharedAppState>,
+    params: &Value,
+) -> Result<Value, (u16, String)> {
+    let latest = state.latest_frame.clone();
+    let ocr_pool = state.ocr_pool.clone();
+    let fresh = params.get("fresh").and_then(Value::as_bool).unwrap_or(false);
+    let coord_space = params
+        .get("coord_space")
+        .and_then(Value::as_str)
+        .unwrap_or("frame")
+        .to_string();
+    let roi = parse_roi_param(params);
+    let lang = params
+        .get("lang")
+        .and_then(Value::as_str)
+        .unwrap_or("ch")
+        .to_string();
+    let min_score = params
+        .get("min_score")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.5)
+        .clamp(0.0, 1.0);
+    let contains = params
+        .get("contains")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let engine = params
+        .get("engine")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    tokio::task::spawn_blocking(move || {
+        let frame = vision::acquire_frame(&latest, fresh, &coord_space, None, None)
+            .map_err(|e| (500u16, e))?;
+        let (bgr, rect, stride) = if let Some(r) = roi {
+            vision::crop_bgr24(&frame, Some(r)).map_err(|e| (400u16, e))?
+        } else {
+            (
+                frame.bgr.clone(),
+                Roi {
+                    x: 0,
+                    y: 0,
+                    w: frame.width,
+                    h: frame.height,
+                },
+                frame.stride,
+            )
+        };
+        let mut out = ocr_pool
+            .run_ocr(
+                &bgr,
+                rect.w,
+                rect.h,
+                stride,
+                rect.x,
+                rect.y,
+                &lang,
+                min_score,
+                contains.as_deref(),
+                engine.as_deref(),
+            )
+            .map_err(|e| (502u16, e))?;
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("source".to_string(), json!(frame.source));
+            obj.insert("width".to_string(), json!(frame.width));
+            obj.insert("height".to_string(), json!(frame.height));
+            obj.insert("screen_width".to_string(), json!(frame.screen_w));
+            obj.insert("screen_height".to_string(), json!(frame.screen_h));
+            obj.insert("roi".to_string(), json!(rect));
+            obj.insert("captured_at_ms".to_string(), json!(frame.captured_at_ms));
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| (500u16, format!("OCR task failed: {}", e)))?
+}
+
+pub(super) async fn exec_input_commands(
+    state: &Arc<SharedAppState>,
+    params: &Value,
+) -> Result<Value, (u16, String)> {
+    let commands: Vec<Value> = if let Some(arr) = params.get("commands").and_then(Value::as_array) {
+        arr.clone()
+    } else if let Some(cmd) = params.get("command").filter(|v| v.is_object()) {
+        vec![cmd.clone()]
+    } else if params.get("type").and_then(Value::as_str).is_some() {
+        vec![params.clone()]
+    } else {
+        return Err((
+            400,
+            "Provide a command object with `type` (e.g. {\"type\":\"click\",\"x\":640,\"y\":360}) or {\"commands\": [...]}"
+                .to_string(),
+        ));
+    };
+    if commands.is_empty() || commands.len() > 200 {
+        return Err((400, "commands must contain 1 to 200 entries".to_string()));
+    }
+    let coord_space = params
+        .get("coord_space")
+        .and_then(Value::as_str)
+        .unwrap_or("frame")
+        .to_string();
+    let release_on_end = params
+        .get("release_on_end")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let ctrl = state.direct_input.clone();
+
+    tokio::task::spawn_blocking(move || {
+        ctrl.exec_commands(&commands, &coord_space, release_on_end)
+            .map_err(|e| (500u16, e))
+    })
+    .await
+    .map_err(|e| (500u16, format!("Input exec task failed: {}", e)))?
+}
+
+pub(super) async fn exec_input_release(state: &Arc<SharedAppState>) -> Result<Value, (u16, String)> {
+    let ctrl = state.direct_input.clone();
+    tokio::task::spawn_blocking(move || ctrl.release_all().map_err(|e| (500u16, e)))
+        .await
+        .map_err(|e| (500u16, format!("Input release task failed: {}", e)))?
+}
+
+pub(super) async fn exec_input_state(state: &Arc<SharedAppState>) -> Result<Value, (u16, String)> {
+    let ctrl = state.direct_input.clone();
+    tokio::task::spawn_blocking(move || ctrl.state().map_err(|e| (500u16, e)))
+        .await
+        .map_err(|e| (500u16, format!("Input state task failed: {}", e)))?
+}
+
 fn reveal_in_explorer(path: &std::path::Path, select_file: bool) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new("explorer.exe");
@@ -659,7 +1277,7 @@ fn is_safe_recording_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-fn list_local_recordings(state: &Arc<SharedAppState>) -> Value {
+pub(super) fn list_local_recordings(state: &Arc<SharedAppState>) -> Value {
     let base_dir = state.recordings_base_dir(None);
     let active_dir = state
         .live

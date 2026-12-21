@@ -9,14 +9,16 @@
 
 use crate::core::auth::{codex_auth_path, decode_jwt_claims, now_unix_secs, CodexAuth};
 use crate::core::logx;
+use crate::core::vision::{DirectInputController, OcrWorkerPool};
+use crate::media::capture::CapturedFrame;
 use crate::net::signaling;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 const OPENAI_OAUTH_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
@@ -266,6 +268,9 @@ pub struct SharedAppState {
     pub agent_history_path: PathBuf,
     pub web_stop_requested: AtomicBool,
     pub skill_dir: PathBuf,
+    pub latest_frame: Arc<Mutex<Option<Arc<CapturedFrame>>>>,
+    pub ocr_pool: Arc<OcrWorkerPool>,
+    pub direct_input: Arc<DirectInputController>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -293,6 +298,8 @@ impl SharedAppState {
             .unwrap_or_else(|| store.data_dir().to_path_buf())
             .join("skills");
         let _ = fs::create_dir_all(&skill_dir);
+        let ocr_pool = Arc::new(OcrWorkerPool::new(store.data_dir()));
+        let direct_input = Arc::new(DirectInputController::new());
         Self {
             store: Mutex::new(store),
             live: Mutex::new(LiveSessionStatus {
@@ -307,6 +314,9 @@ impl SharedAppState {
             agent_history_path,
             web_stop_requested: AtomicBool::new(false),
             skill_dir,
+            latest_frame: Arc::new(Mutex::new(None)),
+            ocr_pool,
+            direct_input,
         }
     }
 

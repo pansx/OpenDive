@@ -417,6 +417,35 @@ impl CommandExecutor {
         }
     }
 
+    pub fn held_keys_vks(&self) -> Vec<u16> {
+        let mut v: Vec<u16> = self.held_keys.iter().copied().collect();
+        v.sort_unstable();
+        v
+    }
+
+    pub fn held_button_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.held_buttons.iter().cloned().collect();
+        v.sort();
+        v
+    }
+
+    pub fn sync_cursor_from_os(&mut self) {
+        if self.target_hwnd.is_some() {
+            return;
+        }
+        let mut pt = win32::POINT::default();
+        if unsafe { win32::GetCursorPos(&mut pt) } != 0 {
+            let fx = (((pt.x - self.screen_origin_x) as f64 / self.screen_w.max(1) as f64)
+                * self.frame_w as f64)
+                .round() as i32;
+            let fy = (((pt.y - self.screen_origin_y) as f64 / self.screen_h.max(1) as f64)
+                * self.frame_h as f64)
+                .round() as i32;
+            self.cur_x = fx.clamp(0, self.frame_w - 1);
+            self.cur_y = fy.clamp(0, self.frame_h - 1);
+        }
+    }
+
     fn cancellable_sleep(&self, ms: u64) {
         let mut rem = ms;
         while rem > 0 && !self.cancel_flag.load(Ordering::Relaxed) {

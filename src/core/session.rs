@@ -778,6 +778,7 @@ pub async fn run_session(
         },
         force_kf.clone(),
         recorder.clone(),
+        Some(shared_state.latest_frame.clone()),
     ) {
         Ok(v) => v,
         Err(e) => {
