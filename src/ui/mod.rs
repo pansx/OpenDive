@@ -1,6 +1,6 @@
 //! Minimalist always-on-top floating pill UI matching the Skydive floating capsule design.
 //! Pairs a premultiplied ARGB `UpdateLayeredWindow` surface (`render.rs`) with an owned borderless
-//! Win32 `EDIT` control (full CJK/English IME) and `WDA_EXCLUDEFROMCAPTURE` screen-capture exclusion.
+//! Win32 `EDIT` control (full CJK/English IME).
 
 pub mod render;
 
@@ -11,9 +11,9 @@ use crate::media::capture;
 use crate::platform::win32;
 use crate::web;
 use render::{
-    blend_gdi_text, dist, draw_circle_aa, draw_fill_stroke_pill, draw_mic_icon, draw_play_triangle,
-    draw_rounded_rect_aa, draw_segment_aa, draw_shadow_pill, draw_sliders_icon, draw_spinner_arc,
-    draw_wifi_alert_icon, measure_text_width, sd_rounded_box,
+    blend_gdi_text, dist, draw_circle_aa, draw_continue_icon, draw_fill_stroke_pill, draw_mic_icon,
+    draw_play_triangle, draw_rounded_rect_aa, draw_segment_aa, draw_shadow_pill, draw_sliders_icon,
+    draw_spinner_arc, draw_wifi_alert_icon, measure_text_width, sd_rounded_box,
 };
 use std::process::Command;
 use std::ptr;
@@ -21,13 +21,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-const LOGICAL_W: f32 = 468.0;
+const LOGICAL_W: f32 = 504.0;
 const LOGICAL_H: f32 = 132.0;
 
 // Top pill geometry (logical px, centered in canvas so bottom pill can expand wider for AI messages)
 const TOP_X: f32 = 38.0;
 const TOP_Y: f32 = 18.0;
-const TOP_W: f32 = 382.0;
+const TOP_W: f32 = 418.0;
 const TOP_H: f32 = 54.0;
 const TOP_R: f32 = 27.0;
 
@@ -50,7 +50,11 @@ const ACT_CX: f32 = 388.0;
 const ACT_CY: f32 = 45.0;
 const ACT_R: f32 = 19.0;
 
-const CLOSE_CX: f32 = 413.0;
+const CONTINUE_CX: f32 = 426.0;
+const CONTINUE_CY: f32 = 45.0;
+const CONTINUE_R: f32 = 16.5;
+
+const CLOSE_CX: f32 = 449.0;
 const CLOSE_CY: f32 = 22.0;
 const CLOSE_R: f32 = 12.5;
 
@@ -100,6 +104,7 @@ enum Hit {
     Panel,
     Mic,
     Action,
+    Continue,
     Close,
     Retry,
     StatusBar,
@@ -137,6 +142,9 @@ struct AppState {
     shared: Arc<SharedAppState>,
     phase: UiPhase,
     last_prompt: String,
+    /// Notes (`ink`/`label` texts) seen in the most recent session, used by the Continue button
+    /// to resume with context instead of starting a brand-new conversation.
+    context_notes: Vec<String>,
     mic_enabled: Arc<AtomicBool>,
     mic_level: Arc<AtomicU32>,
     session: Option<SessionHandle>,
@@ -200,6 +208,9 @@ impl AppState {
         }
         if dist(lx, ly, ACT_CX, ACT_CY) <= ACT_R + 1.0 {
             return Hit::Action;
+        }
+        if dist(lx, ly, CONTINUE_CX, CONTINUE_CY) <= CONTINUE_R + 1.0 {
+            return Hit::Continue;
         }
         if dist(lx, ly, MIC_CX, MIC_CY) <= MIC_R + 1.0 {
             return Hit::Mic;
@@ -271,6 +282,8 @@ impl AppState {
             proxy_override: settings.proxy_override,
             debug_mode: self.opts.debug_mode || settings.debug_mode,
             debug_dir: self.opts.debug_dir.clone().or(settings.debug_dir),
+            idle_continue_secs: settings.idle_continue_secs,
+            idle_stop_secs: settings.idle_stop_secs,
         };
 
         self.session = Some(SessionHandle {
@@ -326,6 +339,7 @@ impl AppState {
                 String::new()
             } else {
                 self.clear_edit_text();
+                self.context_notes.clear();
                 text
             };
             self.start_session(prompt);
@@ -342,6 +356,7 @@ impl AppState {
             let text = self.read_edit_text();
             if !text.is_empty() {
                 self.clear_edit_text();
+                self.context_notes.clear();
             }
             self.start_session(text);
         }
@@ -350,6 +365,63 @@ impl AppState {
     fn on_retry(&mut self) {
         let prompt = self.last_prompt.clone();
         self.start_session(prompt);
+    }
+
+    /// True when there is a previous session we can resume (task prompt and/or notes).
+    fn has_continue_context(&self) -> bool {
+        !self.is_active() && (!self.last_prompt.trim().is_empty() || !self.context_notes.is_empty())
+    }
+
+    /// Build the prompt for the Continue button: original task + the last notes from the
+    /// previous session, so the new connection picks up where the old one stopped.
+    fn build_continue_prompt(&self) -> String {
+        let mut s = String::new();
+        let base = self.last_prompt.trim();
+        if !base.is_empty() {
+            s.push_str("继续上一次会话中未完成的任务，不要重新开始。\n\n【原任务】\n");
+            s.push_str(base);
+            s.push('\n');
+        }
+        if !self.context_notes.is_empty() {
+            s.push_str("\n【上一次会话的最后进展】\n");
+            for note in self
+                .context_notes
+                .iter()
+                .rev()
+                .take(8)
+                .collect::<Vec<_>>()
+                .iter()
+                .rev()
+            {
+                s.push_str("- ");
+                s.push_str(note.trim());
+                s.push('\n');
+            }
+        }
+        s.push_str("\n请从中断处继续完成任务。");
+        s
+    }
+
+    fn on_continue_button(&mut self) {
+        if self.is_active() {
+            return;
+        }
+        if !self.has_continue_context() {
+            // Nothing to resume: fall back to whatever is typed in the edit box.
+            let text = self.read_edit_text();
+            if !text.is_empty() {
+                self.clear_edit_text();
+                self.start_session(text);
+            }
+            return;
+        }
+        let base_prompt = self.last_prompt.clone();
+        let prompt = self.build_continue_prompt();
+        // The previous notes are now folded into the prompt; start fresh for the new session.
+        self.context_notes.clear();
+        self.start_session(prompt);
+        // Keep the original task prompt so Retry still re-sends the real task.
+        self.last_prompt = base_prompt;
     }
 
     fn on_toggle_mic(&mut self) {
@@ -402,8 +474,21 @@ impl AppState {
                 }
                 UiEvent::AiMessage(msg) => {
                     if let UiPhase::Live { ai_message, .. } = &mut self.phase {
-                        *ai_message = msg;
+                        *ai_message = msg.clone();
                         self.dirty = true;
+                    }
+                    let t = msg.trim();
+                    if !t.is_empty()
+                        && self
+                            .context_notes
+                            .last()
+                            .map(|l| l.trim() != t)
+                            .unwrap_or(true)
+                    {
+                        self.context_notes.push(t.to_string());
+                        if self.context_notes.len() > 24 {
+                            self.context_notes.remove(0);
+                        }
                     }
                 }
                 UiEvent::Stats { rtt_ms: rtt, .. } => {
@@ -750,6 +835,40 @@ impl AppState {
             );
         }
 
+        // 4.5 Continue previous session button (right of the play/stop button)
+        {
+            let kcx = CONTINUE_CX * s;
+            let kcy = CONTINUE_CY * s;
+            let has_ctx = self.has_continue_context();
+            let k_bg = if !has_ctx {
+                (250, 250, 251)
+            } else if self.hover == Hit::Continue {
+                (219, 234, 254)
+            } else {
+                (243, 244, 246)
+            };
+            let k_fg = if !has_ctx {
+                (188, 193, 201)
+            } else if self.hover == Hit::Continue {
+                (29, 99, 184)
+            } else {
+                (92, 100, 114)
+            };
+            draw_circle_aa(
+                &mut self.canvas,
+                w,
+                h,
+                kcx,
+                kcy,
+                CONTINUE_R * s,
+                k_bg.0,
+                k_bg.1,
+                k_bg.2,
+                1.0,
+            );
+            draw_continue_icon(&mut self.canvas, w, h, kcx, kcy, 5.0 * s, k_fg);
+        }
+
         // 5. Overlapping top-right × Close button
         let ccx = CLOSE_CX * s;
         let ccy = CLOSE_CY * s;
@@ -989,7 +1108,6 @@ pub fn run_floating_ui(opts: UiOptions, shared: Arc<SharedAppState>) -> i32 {
             logx::error("UI", "Failed creating floating pill window");
             return 1;
         }
-        win32::SetWindowDisplayAffinity(hwnd, win32::WDA_EXCLUDEFROMCAPTURE);
 
         let edit_class = win32::wide("EDIT");
         let edit_hwnd = win32::CreateWindowExW(
@@ -1006,7 +1124,6 @@ pub fn run_floating_ui(opts: UiOptions, shared: Arc<SharedAppState>) -> i32 {
             hinst,
             ptr::null_mut(),
         );
-        win32::SetWindowDisplayAffinity(edit_hwnd, win32::WDA_EXCLUDEFROMCAPTURE);
 
         let font_face = win32::wide("Segoe UI");
         let edit_font = win32::CreateFontW(
@@ -1136,6 +1253,7 @@ pub fn run_floating_ui(opts: UiOptions, shared: Arc<SharedAppState>) -> i32 {
             mic_enabled: Arc::new(AtomicBool::new(init_mic)),
             mic_level: Arc::new(AtomicU32::new(0.0f32.to_bits())),
             last_prompt: opts.initial_prompt.clone(),
+            context_notes: Vec::new(),
             opts,
             shared,
             phase,
@@ -1306,7 +1424,9 @@ unsafe extern "system" fn main_wnd_proc(
                 st.render();
             }
             let cursor = match hit {
-                Hit::Panel | Hit::Mic | Hit::Action | Hit::Close | Hit::Retry => win32::IDC_HAND,
+                Hit::Panel | Hit::Mic | Hit::Action | Hit::Continue | Hit::Close | Hit::Retry => {
+                    win32::IDC_HAND
+                }
                 _ => win32::IDC_ARROW,
             };
             win32::SetCursor(win32::LoadCursorW(ptr::null_mut(), cursor));
@@ -1329,6 +1449,9 @@ unsafe extern "system" fn main_wnd_proc(
                 }
                 Hit::Action => {
                     st.on_action_button();
+                }
+                Hit::Continue => {
+                    st.on_continue_button();
                 }
                 Hit::Panel => {
                     st.on_open_panel();

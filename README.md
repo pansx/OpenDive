@@ -26,7 +26,7 @@
   - 纯 Rust 2D SDF 预乘 ARGB 抗锯齿渲染（`UpdateLayeredWindow`），无重型 WebView / Electron 运行时开销。
   - 原生 Win32 无边框 `EDIT` 输入框，完整支持中英文输入法（IME）、粘贴、回车启动及运行中实时文字纠偏（`input.text.append`）。
   - 点击浮窗右侧**滑块设置图标**（或右键浮窗）一键在浏览器打开本地管理面板。
-  - 自动开启 `WDA_EXCLUDEFROMCAPTURE`，浮窗自身不会出现在推流画面中，避免模型误点浮窗。
+  - 浮窗与输入框均正常参与系统截屏、录屏与远程桌面画面，不做任何采集排除处理。
   - 实时显示 AI 语音/文字反馈（`ink` / `label` / `confirm`）、连接 RTT 延迟与错误原因，一键 `Retry`，双击底部状态栏直接打开本地诊断日志。
 - **高可靠 `rustls` HTTP/2 信令**
   - 自动读取 `HTTPS_PROXY` / `ALL_PROXY` / `HTTP_PROXY` 及 Windows WinINet 系统代理注册表，并可在面板中配置代理覆盖或 `direct` 强制直连。
@@ -146,11 +146,12 @@ opendive/
 ### 运行环境要求（Requirements）
 
 1. **操作系统**：Windows 10 / 11（64 位 x64）。
-2. **账号凭证（二选一或组合使用）**：
+2. **管理员权限（必需）**：release 版 `opendive.exe` 内嵌 `requireAdministrator` manifest，启动时会弹出 UAC。Windows 的 UIPI（用户界面特权隔离）会静默丢弃低完整性进程发往高完整性窗口的模拟输入，因此当目标游戏/浏览器以管理员权限运行时，OpenDive 必须以管理员权限运行，否则 `computer.commands` 的点击与按键不会生效（日志仍显示 `succeeded`）。debug 构建不强制提权，但程序在检测到未提权时会尝试自动以 `runas` 重启自身。
+3. **账号凭证（二选一或组合使用）**：
    - 本地已登录 Codex CLI 或 Codex 桌面版，存在 `%USERPROFILE%\.codex\auth.json`（或通过 `CODEX_HOME` 环境变量指定目录）；
    - 或直接启动 OpenDive 本地 Web 管理面板导入 **CLIProxyAPI（CPA）** `codex-*.json` / Codex `auth.json` 账号凭证。
-3. **WebRTC 运行时**：已安装 OpenAI Codex 桌面版（程序会自动通过 `Get-AppxPackage OpenAI.Codex` 定位 `SkydiveRTC.dll`，也可手动设置 `SKYDIVE_RTC_DIR` 或将相关 DLL 放在可执行文件同目录）。
-4. **FFmpeg**：系统 `PATH` 中包含 `ffmpeg.exe`，或将其放在可执行文件同目录，或通过 `FFMPEG_PATH` 环境变量指定路径。
+4. **WebRTC 运行时**：已安装 OpenAI Codex 桌面版（程序会自动通过 `Get-AppxPackage OpenAI.Codex` 定位 `SkydiveRTC.dll`，也可手动设置 `SKYDIVE_RTC_DIR` 或将相关 DLL 放在可执行文件同目录）。
+5. **FFmpeg**：系统 `PATH` 中包含 `ffmpeg.exe`，或将其放在可执行文件同目录，或通过 `FFMPEG_PATH` 环境变量指定路径。
 
 ---
 
@@ -185,6 +186,7 @@ cargo build --release
 | 输入任务后按 **Enter** 或点击深色圆形按钮 | 启动实时屏幕 + 语音会话 |
 | 会话运行中继续输入文字并按 **Enter** | 发送实时纠偏指令（`input.text.append`） |
 | 点击麦克风按钮 | 随时切换开麦 / 静音（实时音量脉冲反馈） |
+| 点击播放键右侧的「继续」按钮 | 携带上一会话的任务与最后进展，续接同一个任务（而不是开新对话） |
 | 点击滑块图标或右键浮窗 | 在浏览器打开内置本地 Web 管理面板（默认 `http://127.0.0.1:17891`） |
 | 按 **Esc** | 清空输入框；输入框为空时停止当前会话 |
 | 拖动胶囊空白区域 | 自由移动置顶浮窗位置 |

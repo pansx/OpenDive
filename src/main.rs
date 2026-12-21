@@ -192,6 +192,24 @@ fn main() {
     }
 
     logx::init(args.log_path.as_deref());
+
+    // OpenDive injects synthetic input into the desktop. Windows UIPI drops those messages
+    // when the target window belongs to a higher-integrity process (an elevated browser or
+    // game), so the process must run as administrator. Re-launch elevated when possible.
+    if !win32::is_elevated() {
+        if win32::relaunch_elevated() {
+            logx::info(
+                "ADMIN",
+                "Not elevated; relaunched with administrator privileges",
+            );
+            return;
+        }
+        logx::warn(
+            "ADMIN",
+            "Not running as administrator: input into elevated windows will be blocked by UIPI",
+        );
+    }
+
     let shared = Arc::new(SharedAppState::load_or_init());
 
     if args.panel_only {
@@ -280,6 +298,8 @@ fn run_headless(args: CliArgs, shared: Arc<SharedAppState>) -> i32 {
         proxy_override: settings.proxy_override,
         debug_mode: args.debug_mode || settings.debug_mode,
         debug_dir: args.debug_dir.or(settings.debug_dir),
+        idle_continue_secs: settings.idle_continue_secs,
+        idle_stop_secs: settings.idle_stop_secs,
     };
 
     let rt = match tokio::runtime::Builder::new_multi_thread()

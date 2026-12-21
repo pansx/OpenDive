@@ -572,6 +572,22 @@
           <label for="set-debug-dir">Debug 录制目录（留空默认存至数据目录下的 <code>recordings\</code>）</label>
           <input id="set-debug-dir" type="text" placeholder="例如 D:\opendive_recordings 或留空自动">
         </div>
+        <div class="form-grid" style="margin-block-start:10px">
+          <div class="field">
+            <label for="set-idle-continue">闲置自动继续（秒，0 = 关闭）</label>
+            <input id="set-idle-continue" type="number" min="0" max="600" value="15">
+          </div>
+          <div class="field">
+            <label for="set-idle-stop">闲置自动停止（秒，0 = 关闭）</label>
+            <input id="set-idle-stop" type="number" min="0" max="3600" value="60">
+          </div>
+        </div>
+        <p style="margin:6px 0 0;color:var(--muted);font-size:12.5px">
+          模型在一轮结束后常会停下来等你回话（例如「这关还差力量 S，星琼尚未领完」）。
+          闲置达到「自动继续」秒数时，会先用最便宜的模型判断该回复能否继续：能则自动发送「继续」，
+          不能（提问、缺凭证、硬阻塞或任务已完成）则立即结束会话。
+          「自动停止」是分类器不可用时的兜底上限。
+        </p>
         <div class="row">
           <button type="button" id="btn-save-settings" class="primary">保存配置</button>
         </div>
@@ -776,6 +792,8 @@
       $('set-mic').checked = !!s.enable_mic;
       $('set-debug').checked = !!s.debug_mode;
       $('set-debug-dir').value = s.debug_dir || '';
+      $('set-idle-continue').value = s.idle_continue_secs ?? 15;
+      $('set-idle-stop').value = s.idle_stop_secs ?? 60;
       $('kpi-strategy').textContent = s.strategy || 'failover';
     }
 
@@ -887,6 +905,8 @@
         enable_mic: $('set-mic').checked,
         debug_mode: $('set-debug').checked,
         debug_dir: $('set-debug-dir').value.trim() || null,
+        idle_continue_secs: parseInt($('set-idle-continue').value, 10) || 0,
+        idle_stop_secs: parseInt($('set-idle-stop').value, 10) || 0,
         panel_port: 17891,
       };
       try {

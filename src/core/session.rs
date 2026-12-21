@@ -3,6 +3,7 @@
 //! -> Closed-loop NTP feedback.
 
 use crate::core::accounts::{refresh_oauth_token, SharedAppState, StoredAccount};
+use crate::core::auth::CodexAuth;
 use crate::core::recorder::{SessionMeta, SessionRecorder};
 use crate::core::{auth, logx};
 use crate::input::{
@@ -15,7 +16,7 @@ use crate::net::rtc::{RtcEvent, RtcPeer, RtcStats};
 use crate::net::signaling::{self, SignalingError};
 use crate::platform::win32;
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -55,6 +56,10 @@ pub struct SessionConfig {
     pub proxy_override: Option<String>,
     pub debug_mode: bool,
     pub debug_dir: Option<String>,
+    /// Idle time before asking the cheap classifier whether to auto-continue (0 = disabled).
+    pub idle_continue_secs: u64,
+    /// Hard idle ceiling: stop even when the classifier is unavailable (0 = disabled).
+    pub idle_stop_secs: u64,
 }
 
 impl Default for SessionConfig {
@@ -74,6 +79,8 @@ impl Default for SessionConfig {
             proxy_override: None,
             debug_mode: false,
             debug_dir: None,
+            idle_continue_secs: 15,
+            idle_stop_secs: 60,
         }
     }
 }
@@ -298,8 +305,9 @@ pub async fn run_session(
         return summary;
     }
 
-    // Signaling with automatic OAuth refresh & multi-account failover
-    let (answer, active_acct_label) = if let Some(fb) = fallback_auth {
+    // Signaling with automatic OAuth refresh & multi-account failover.
+    // The auth that actually won is kept for the idle watchdog's classifier calls.
+    let (answer, active_acct_label, active_auth) = if let Some(fb) = fallback_auth {
         emit(UiEvent::Connecting("Connecting to Skydive…".to_string()));
         match signaling::exchange_offer(
             &fb,
@@ -314,8 +322,10 @@ pub async fn run_session(
             Ok(ans) => (
                 ans,
                 fb.email
-                    .or(fb.plan_type)
+                    .clone()
+                    .or(fb.plan_type.clone())
                     .unwrap_or_else(|| "codex-auth".to_string()),
+                Some(fb),
             ),
             Err(e) => {
                 let msg = e.message().to_string();
@@ -329,6 +339,7 @@ pub async fn run_session(
     } else {
         let mut chosen_ans = None;
         let mut chosen_label = String::new();
+        let mut chosen_auth: Option<CodexAuth> = None;
         let mut last_err = "No enabled accounts available".to_string();
         let total = candidates.len();
 
@@ -398,6 +409,7 @@ pub async fn run_session(
                     }
                     chosen_ans = Some(ans);
                     chosen_label = label;
+                    chosen_auth = Some(acct.to_codex_auth());
                     break;
                 }
                 Err(SignalingError::AuthExpired(msg)) => {
@@ -444,6 +456,7 @@ pub async fn run_session(
                         }
                         chosen_ans = Some(ans2);
                         chosen_label = label;
+                        chosen_auth = Some(acct.to_codex_auth());
                         break;
                     }
                     if let Ok(mut store) = shared_state.store.lock() {
@@ -473,7 +486,7 @@ pub async fn run_session(
         }
 
         match chosen_ans {
-            Some(ans) => (ans, chosen_label),
+            Some(ans) => (ans, chosen_label, chosen_auth),
             None => {
                 emit(UiEvent::Error(last_err.clone()));
                 shared_state.set_live_status("Error", None, None);
@@ -639,6 +652,8 @@ pub async fn run_session(
     let cay_w = cursor_ay.clone();
     let last_note = Arc::new(Mutex::new(None::<String>));
     let last_note_w = last_note.clone();
+    let note_seq = Arc::new(AtomicU64::new(0));
+    let note_seq_w = note_seq.clone();
     let (fw, fh) = (cfg.width, cfg.height);
 
     let exec_thread = std::thread::spawn(move || {
@@ -728,6 +743,7 @@ pub async fn run_session(
                     if let Ok(mut g) = last_note_w.lock() {
                         *g = Some(note.clone());
                     }
+                    note_seq_w.fetch_add(1, Ordering::Relaxed);
                     shared_w.update_live_metrics(None, Some(note.clone()));
                     let _ = ui_tx_w.send(UiEvent::AiMessage(note));
                 } else if !outcome.summary.ends_with("()") {
@@ -782,6 +798,21 @@ pub async fn run_session(
         .timeout_secs
         .map(|s| Instant::now() + Duration::from_secs(s));
 
+    // Idle watchdog: Skydive often ends a turn with a short message ("这关还差力量 S，星琼尚未领完")
+    // and waits for the user instead of continuing the task. Before nudging it with "继续" we ask
+    // the cheapest model whether that reply actually invites more work, then stop the session when
+    // it stays silent for `idle_stop_secs`.
+    let watchdog_auth = active_auth.clone();
+    let watchdog_proxy = proxy_override.clone();
+    let idle_continue = Duration::from_secs(cfg.idle_continue_secs);
+    let idle_stop = Duration::from_secs(cfg.idle_stop_secs);
+    let mut idle_tick = tokio::time::interval(Duration::from_secs(1));
+    idle_tick.tick().await;
+    let mut last_activity = Instant::now();
+    let mut last_continue: Option<Instant> = None;
+    let mut auto_continues: u32 = 0;
+    let mut last_auto_seq: u64 = 0;
+
     while !stop_flag.load(Ordering::Relaxed)
         && !exec_finished.load(Ordering::Relaxed)
         && !rtc.shared().closed.load(Ordering::Relaxed)
@@ -808,6 +839,167 @@ pub async fn run_session(
         }
 
         tokio::select! {
+            _ = idle_tick.tick() => {
+                let idle = last_activity.elapsed();
+
+                // Fast path: the model just sent a "paused mid-task" line (「还差力量 S」「下一个要肝哪个？」…).
+                // The regex is precise enough that we can answer with 「继续」 without waiting for the
+                // 15s idle timeout or paying for a classifier call. A 2s settle keeps us from cutting in
+                // while the model is still streaming the rest of its turn.
+                let seq = note_seq.load(Ordering::Relaxed);
+                if idle_continue.as_secs() > 0
+                    && seq != last_auto_seq
+                    && idle >= Duration::from_secs(2)
+                {
+                    let last_msg = last_note
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone())
+                        .unwrap_or_default();
+                    if crate::core::autocontinue::should_auto_continue(&last_msg) {
+                        last_auto_seq = seq;
+                        let msg_val = json!({
+                            "type": "input.text.append",
+                            "event_id": format!("evt_{}", &Uuid::new_v4().simple().to_string()[..12]),
+                            // The server only accepts the enum "typed" (or "spoken_summary" for voice).
+                            "source": "typed",
+                            "text": "继续",
+                        });
+                        let ok = rtc.send_json(&msg_val.to_string());
+                        if let Some(ref rec) = recorder {
+                            rec.record_event("rtc.send", json!({ "ok": ok, "payload": msg_val }));
+                        }
+                        auto_continues += 1;
+                        last_continue = Some(Instant::now());
+                        logx::info(
+                            "SESSION",
+                            &format!(
+                                "Pattern hit on {:?} -> auto-continue #{} (ok={})",
+                                last_msg.chars().take(40).collect::<String>(),
+                                auto_continues,
+                                ok
+                            ),
+                        );
+                        emit(UiEvent::ActionUpdate(format!(
+                            "Auto-continue #{}",
+                            auto_continues
+                        )));
+                        continue;
+                    }
+                    last_auto_seq = seq;
+                }
+
+                if idle_stop.as_secs() > 0 && idle >= idle_stop {
+                    let last_msg = last_note
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone())
+                        .unwrap_or_default();
+                    logx::info(
+                        "SESSION",
+                        &format!(
+                            "Idle for {:.0}s (>= {}s) with no model activity: stopping session; last message: {}",
+                            idle.as_secs_f64(),
+                            idle_stop.as_secs(),
+                            if last_msg.is_empty() { "<none>" } else { &last_msg }
+                        ),
+                    );
+                    let stopped = if last_msg.is_empty() {
+                        format!("Idle {}s, stopped", idle_stop.as_secs())
+                    } else {
+                        format!("Idle {}s, stopped: {}", idle_stop.as_secs(), last_msg)
+                    };
+                    emit(UiEvent::Finished(stopped));
+                    break;
+                }
+
+                if idle_continue.as_secs() > 0
+                    && idle >= idle_continue
+                    && last_continue.map(|t| t.elapsed() >= idle_continue).unwrap_or(true)
+                {
+                    // Ask the cheapest model whether the last reply actually invites more work.
+                    // YES -> send "继续"; NO -> the reply needs a human or the task is done, so stop.
+                    let last_msg = last_note
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone())
+                        .unwrap_or_default();
+                    let verdict = match watchdog_auth.as_ref() {
+                        Some(a) => {
+                            crate::net::classifier::should_auto_continue(
+                                a,
+                                &last_msg,
+                                watchdog_proxy.as_deref(),
+                            )
+                            .await
+                        }
+                        None => None,
+                    };
+
+                    match verdict {
+                        Some(true) => {
+                            let msg_val = json!({
+                                "type": "input.text.append",
+                                "event_id": format!("evt_{}", &Uuid::new_v4().simple().to_string()[..12]),
+                                // The server only accepts the enum "typed" (or "spoken_summary"
+                                // for voice). A custom value like "auto" is rejected with
+                                // "Expected a valid computer-profile event."
+                                "source": "typed",
+                                "text": "继续",
+                            });
+                            let msg = msg_val.to_string();
+                            let ok = rtc.send_json(&msg);
+                            if let Some(ref rec) = recorder {
+                                rec.record_event("rtc.send", json!({ "ok": ok, "payload": msg_val }));
+                            }
+                            auto_continues += 1;
+                            last_continue = Some(Instant::now());
+                            logx::info(
+                                "SESSION",
+                                &format!(
+                                    "Idle {:.0}s: classifier said continue -> auto-continue #{} (ok={})",
+                                    idle.as_secs_f64(),
+                                    auto_continues,
+                                    ok
+                                ),
+                            );
+                            emit(UiEvent::ActionUpdate(format!(
+                                "Auto-continue #{}",
+                                auto_continues
+                            )));
+                        }
+                        Some(false) => {
+                            // The reply needs the human (question, missing credentials, hard blocker,
+                            // or the task is already done), so there is nothing to continue.
+                            logx::info(
+                                "SESSION",
+                                &format!(
+                                    "Idle {:.0}s: classifier said the reply cannot be continued -> stopping session; last message: {}",
+                                    idle.as_secs_f64(),
+                                    if last_msg.is_empty() { "<none>" } else { &last_msg }
+                                ),
+                            );
+                            // Surface the model's final line so the user can see WHY it stopped.
+                            let stopped = if last_msg.is_empty() {
+                                "无法继续，已停止".to_string()
+                            } else {
+                                format!("无法继续：{}", last_msg)
+                            };
+                            emit(UiEvent::Finished(stopped));
+                            break;
+                        }
+                        None => {
+                            // Classifier unavailable (network/API error): stay conservative and let
+                            // the idle_stop deadline decide instead of guessing.
+                            last_continue = Some(Instant::now());
+                            logx::warn(
+                                "SESSION",
+                                "Idle watchdog: classifier unavailable, skipping auto-continue",
+                            );
+                        }
+                    }
+                }
+            }
             _ = stats_tick.tick() => {
                 rtc.request_stats();
                 let st = rtc.stats();
@@ -856,6 +1048,9 @@ pub async fn run_session(
                             if let Some(ref rec) = recorder {
                                 rec.record_event("rtc.recv", v.clone());
                             }
+                            // Any inbound model traffic counts as activity for the watchdog.
+                            last_activity = Instant::now();
+                            last_continue = None;
                             match v.get("type").and_then(|t| t.as_str()).unwrap_or("") {
                                 "computer.commands" => {
                                     let ready = accumulator.ingest(&v);

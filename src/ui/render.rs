@@ -271,6 +271,23 @@ pub fn draw_play_triangle(
     }
 }
 
+/// "Continue previous session" icon: two stacked play triangles (fast-forward style)
+/// rendered at (cx, cy) in scaled pixel units.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_continue_icon(
+    buf: &mut [u32],
+    w: usize,
+    h: usize,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    col: (u8, u8, u8),
+) {
+    // Two small play triangles side by side.
+    draw_play_triangle(buf, w, h, cx - size * 0.75, cy, size * 0.85, col);
+    draw_play_triangle(buf, w, h, cx + size * 0.45, cy, size * 0.85, col);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_mic_icon(
     buf: &mut [u32],

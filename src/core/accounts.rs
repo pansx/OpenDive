@@ -37,6 +37,10 @@ pub struct AppSettings {
     pub panel_port: u16,
     pub debug_mode: bool,
     pub debug_dir: Option<String>,
+    /// Auto-continue when the model goes idle mid-task (0 disables).
+    pub idle_continue_secs: u64,
+    /// Stop the session when it stays idle this long (0 disables).
+    pub idle_stop_secs: u64,
 }
 
 impl Default for AppSettings {
@@ -53,6 +57,8 @@ impl Default for AppSettings {
             panel_port: 17891,
             debug_mode: false,
             debug_dir: None,
+            idle_continue_secs: 15,
+            idle_stop_secs: 60,
         }
     }
 }

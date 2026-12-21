@@ -53,7 +53,6 @@ pub const BI_RGB: DWORD = 0;
 pub const DIB_RGB_COLORS: UINT = 0;
 pub const HALFTONE: i32 = 4;
 pub const PW_RENDERFULLCONTENT: UINT = 2;
-pub const WDA_EXCLUDEFROMCAPTURE: DWORD = 0x0000_0011;
 
 // SendInput
 pub const INPUT_MOUSE: DWORD = 0;
@@ -112,6 +111,7 @@ pub const SWP_HIDEWINDOW: UINT = 0x0080;
 pub const SW_SHOW: i32 = 5;
 pub const SW_SHOWNOACTIVATE: i32 = 4;
 pub const SW_HIDE: i32 = 0;
+pub const SW_SHOWNORMAL: i32 = 1;
 pub const SWP_NOZORDER: UINT = 0x0004;
 pub const SWP_NOACTIVATE: UINT = 0x0010;
 pub const SWP_SHOWWINDOW: UINT = 0x0040;
@@ -353,7 +353,6 @@ extern "system" {
     pub fn EnumChildWindows(hWndParent: HWND, lpEnumFunc: WNDENUMPROC, lParam: LPARAM) -> BOOL;
     pub fn PostMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> BOOL;
     pub fn SendMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
-    pub fn SetWindowDisplayAffinity(hWnd: HWND, dwAffinity: DWORD) -> BOOL;
     pub fn RegisterClassExW(lpWndClass: *const WNDCLASSEXW) -> ATOM;
     pub fn CreateWindowExW(
         dwExStyle: DWORD,
@@ -524,6 +523,8 @@ extern "system" {
     ) -> HANDLE;
     pub fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) -> DWORD;
     pub fn CloseHandle(hObject: HANDLE) -> BOOL;
+    pub fn GetCurrentProcess() -> HANDLE;
+    pub fn GetCommandLineW() -> *const u16;
 }
 
 #[link(name = "advapi32")]
@@ -544,6 +545,30 @@ extern "system" {
         lpcbData: *mut DWORD,
     ) -> LONG;
     pub fn RegCloseKey(hKey: HKEY) -> LONG;
+    pub fn OpenProcessToken(
+        ProcessHandle: HANDLE,
+        DesiredAccess: DWORD,
+        TokenHandle: *mut HANDLE,
+    ) -> BOOL;
+    pub fn GetTokenInformation(
+        TokenHandle: HANDLE,
+        TokenInformationClass: i32,
+        TokenInformation: *mut c_void,
+        TokenInformationLength: DWORD,
+        ReturnLength: *mut DWORD,
+    ) -> BOOL;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    pub fn ShellExecuteW(
+        hwnd: HWND,
+        lpOperation: *const u16,
+        lpFile: *const u16,
+        lpParameters: *const u16,
+        lpDirectory: *const u16,
+        nShowCmd: i32,
+    ) -> HINSTANCE;
 }
 
 #[link(name = "winmm")]
@@ -579,5 +604,91 @@ pub fn enable_dpi_awareness() {
         if SetProcessDpiAwareness(2) != 0 {
             let _ = SetProcessDPIAware();
         }
+    }
+}
+
+/// Returns true when the current process token is elevated (member of Administrators
+/// and running with a High integrity level).
+pub fn is_elevated() -> bool {
+    const TOKEN_QUERY: DWORD = 0x0008;
+    const TOKEN_ELEVATION: i32 = 20;
+
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elevated: DWORD = 0;
+        let mut ret_len: DWORD = 0;
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_ELEVATION,
+            (&mut elevated as *mut DWORD).cast::<c_void>(),
+            std::mem::size_of::<DWORD>() as DWORD,
+            &mut ret_len,
+        );
+        CloseHandle(token);
+        ok != 0 && elevated != 0
+    }
+}
+
+/// Re-launches the current executable elevated via the `runas` verb and returns true when
+/// a new elevated process was spawned (the caller should then exit immediately).
+///
+/// Windows UIPI silently drops synthetic input aimed at higher-integrity windows, so the
+/// executor cannot drive an elevated game/browser without this.
+pub fn relaunch_elevated() -> bool {
+    let mut args: Vec<u16> = Vec::new();
+    unsafe {
+        let raw = GetCommandLineW();
+        if raw.is_null() {
+            return false;
+        }
+        // Skip argv[0] (quoted or bare) and forward only the remaining arguments.
+        let mut p = raw;
+        if *p == b'"' as u16 {
+            p = p.add(1);
+            while *p != 0 && *p != b'"' as u16 {
+                p = p.add(1);
+            }
+            if *p == b'"' as u16 {
+                p = p.add(1);
+            }
+        } else {
+            while *p != 0 && *p != b' ' as u16 {
+                p = p.add(1);
+            }
+        }
+        let mut q = p;
+        while *q != 0 {
+            args.push(*q);
+            q = q.add(1);
+        }
+        args.push(0);
+    }
+
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    let file = wide(&exe.to_string_lossy());
+    let verb = wide("runas");
+    let params = if args.len() > 1 {
+        wide(&String::from_utf16_lossy(&args[..args.len() - 1]))
+    } else {
+        wide("")
+    };
+
+    unsafe {
+        // ShellExecuteW returns a value > 32 on success.
+        let rc = ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            params.as_ptr(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        ) as isize;
+        rc > 32
     }
 }
