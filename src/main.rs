@@ -284,6 +284,7 @@ fn run_headless(args: CliArgs, shared: Arc<SharedAppState>) -> i32 {
     win32::enable_dpi_awareness();
     let settings = shared.store.lock().unwrap().settings();
     let cfg = SessionConfig {
+        conversation_id: shared.current_conversation_id(),
         prompt: args.prompt,
         model: args.model.unwrap_or(settings.model),
         reasoning: args.reasoning.unwrap_or(settings.reasoning),
@@ -299,6 +300,7 @@ fn run_headless(args: CliArgs, shared: Arc<SharedAppState>) -> i32 {
         debug_mode: args.debug_mode || settings.debug_mode,
         debug_dir: args.debug_dir.or(settings.debug_dir),
         record_override: None,
+        auto_continue_override: None,
         idle_continue_secs: settings.idle_continue_secs,
         idle_stop_secs: settings.idle_stop_secs,
     };

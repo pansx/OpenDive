@@ -25,7 +25,8 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetWindowThreadProcessId, IsWindow,
+    GetClientRect, GetWindowThreadProcessId, IsWindow, PostMessageW, WA_ACTIVE, WM_ACTIVATE,
+    WM_ACTIVATEAPP, WM_SETFOCUS,
 };
 
 use crate::protocol::{
@@ -157,8 +158,23 @@ impl BgHookController {
     /// 5. Injects `dll_path` via `OpenProcess` + `VirtualAllocEx` + `WriteProcessMemory` +
     ///    `CreateRemoteThread(LoadLibraryW)`.
     /// 6. Waits up to 3000ms for `hook_status == HOOK_STATUS_READY`.
-    /// 7. Spawns a background heartbeat thread updating `heartbeat_ms` every 500ms.
+    /// Attaches to `hwnd` and starts with `FLAG_ACTIVE` enabled (immediately locking input).
     pub fn attach(hwnd: usize, dll_path: &Path, flags: u32) -> Result<Self, String> {
+        Self::attach_internal(hwnd, dll_path, flags, true)
+    }
+
+    /// Attaches to `hwnd` in passive standby mode (`FLAG_ACTIVE` cleared) so the target window's
+    /// native mouse/keyboard input remains completely unlocked until [`Self::set_active(true)`] is called.
+    pub fn attach_standby(hwnd: usize, dll_path: &Path, flags: u32) -> Result<Self, String> {
+        Self::attach_internal(hwnd, dll_path, flags, false)
+    }
+
+    fn attach_internal(
+        hwnd: usize,
+        dll_path: &Path,
+        flags: u32,
+        start_active: bool,
+    ) -> Result<Self, String> {
         if hwnd == 0 || unsafe { IsWindow(hwnd as HWND) } == 0 {
             return Err(format!("Target HWND {hwnd:#x} is not a valid window"));
         }
@@ -193,7 +209,12 @@ impl BgHookController {
         let (client_w, client_h) = query_client_size(hwnd as HWND);
 
         let mut mapping = SharedMapping::create_for_pid(pid)?;
-        let effective_flags = FLAG_ACTIVE | (flags & !FLAG_UNBIND_REQUESTED);
+        let base_flags = flags & !FLAG_UNBIND_REQUESTED;
+        let effective_flags = if start_active {
+            FLAG_ACTIVE | base_flags
+        } else {
+            base_flags & !FLAG_ACTIVE
+        };
         mapping
             .state_mut()
             .init(hwnd as u64, pid, client_w, client_h, effective_flags);
@@ -329,6 +350,14 @@ impl BgHookController {
         }
     }
 
+    /// Enqueues a synthetic Raw Input keyboard event into shared memory and returns the tagged
+    /// synthetic `HRAWINPUT` (`LPARAM`) for `PostMessageW(hwnd, WM_INPUT, 0, lparam)`.
+    pub fn push_raw_key(&self, vk: u16, scan_code: u16, extended: bool, key_up: bool) -> Option<isize> {
+        self.mapping
+            .as_ref()
+            .map(|m| m.state().push_raw_key(vk, scan_code, extended, key_up))
+    }
+
     /// Releases all virtually held keys and mouse buttons.
     pub fn release_all(&self) {
         if let Some(m) = &self.mapping {
@@ -348,12 +377,49 @@ impl BgHookController {
         }
     }
 
-    /// Updates feature flags while preserving `FLAG_ACTIVE` and without triggering unbind.
+    /// Updates feature flags while preserving the current `FLAG_ACTIVE` state and without triggering unbind.
     pub fn set_flags(&self, flags: u32) {
         if let Some(m) = &self.mapping {
-            let clean = FLAG_ACTIVE | (flags & !FLAG_UNBIND_REQUESTED);
+            let cur_active = m.state().flags.load(Ordering::Acquire) & FLAG_ACTIVE;
+            let clean = cur_active | (flags & !(FLAG_UNBIND_REQUESTED | FLAG_ACTIVE));
             m.state().flags.store(clean, Ordering::Release);
         }
+    }
+
+    /// Enables or disables input/focus interception (`FLAG_ACTIVE`).
+    ///
+    /// When set to `false`, releases all virtual keys/buttons and clears `FLAG_ACTIVE` so every
+    /// hook detour and subclassed `WndProc` transparently passes through to native Win32 input.
+    /// When transitioning from `false` to `true`, posts non-activating focus wakeup messages so
+    /// backgrounded games resume accepting synthetic input immediately.
+    pub fn set_active(&self, active: bool) {
+        if let Some(m) = &self.mapping {
+            let state = m.state();
+            if active {
+                let prev = state.flags.fetch_or(FLAG_ACTIVE, Ordering::AcqRel);
+                if (prev & FLAG_ACTIVE) == 0 {
+                    let hwnd = self.hwnd as HWND;
+                    if !hwnd.is_null() && unsafe { IsWindow(hwnd) } != 0 {
+                        unsafe {
+                            PostMessageW(hwnd, WM_ACTIVATEAPP, 1, 0);
+                            PostMessageW(hwnd, WM_ACTIVATE, WA_ACTIVE as usize, 0);
+                            PostMessageW(hwnd, WM_SETFOCUS, 0, 0);
+                        }
+                    }
+                }
+            } else {
+                state.release_all_inputs();
+                state.flags.fetch_and(!FLAG_ACTIVE, Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// Returns `true` if `FLAG_ACTIVE` is currently set (input/focus interception engaged).
+    pub fn is_active(&self) -> bool {
+        self.mapping
+            .as_ref()
+            .map(|m| (m.state().flags.load(Ordering::Acquire) & FLAG_ACTIVE) != 0)
+            .unwrap_or(false)
     }
 
     /// Returns a point-in-time snapshot of the hook controller and shared state.

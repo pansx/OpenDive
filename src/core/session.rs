@@ -47,6 +47,7 @@ pub enum UiEvent {
 
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
+    pub conversation_id: String,
     pub prompt: String,
     pub model: String,
     pub reasoning: String,
@@ -63,6 +64,8 @@ pub struct SessionConfig {
     pub debug_dir: Option<String>,
     /// Per-session recording override from WebUI chat checkbox (`Some(true)` forces recording).
     pub record_override: Option<bool>,
+    /// Per-session auto-continue override from WebUI chat checkbox (`Some(false)` disables auto-continue).
+    pub auto_continue_override: Option<bool>,
     /// Idle time before asking the cheap classifier whether to auto-continue (0 = disabled).
     pub idle_continue_secs: u64,
     /// Hard idle ceiling: stop even when the classifier is unavailable (0 = disabled).
@@ -72,6 +75,7 @@ pub struct SessionConfig {
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
+            conversation_id: crate::core::target::DEFAULT_SESSION_KEY.to_string(),
             prompt: String::new(),
             model: "sd-fast".to_string(),
             reasoning: "low".to_string(),
@@ -87,6 +91,7 @@ impl Default for SessionConfig {
             debug_mode: false,
             debug_dir: None,
             record_override: None,
+            auto_continue_override: None,
             idle_continue_secs: 15,
             idle_stop_secs: 60,
         }
@@ -114,6 +119,8 @@ pub struct SteerCommand {
     /// `Some(false)`: stop temporary recording when global debug_mode is off;
     /// `None`: keep current recording untouched.
     pub record: Option<bool>,
+    /// `Some(true/false)`: hot-toggle auto-continue watchdog for the live session.
+    pub auto_continue: Option<bool>,
 }
 
 pub struct SessionHandle {
@@ -128,15 +135,25 @@ impl SessionHandle {
 
     pub fn steer(&self, text: String) -> bool {
         self.steer_tx
-            .send(SteerCommand { text, record: None })
+            .send(SteerCommand {
+                text,
+                record: None,
+                auto_continue: None,
+            })
             .is_ok()
     }
 
-    pub fn steer_with_record(&self, text: String, record: bool) -> bool {
+    pub fn steer_with_options(
+        &self,
+        text: String,
+        record: bool,
+        auto_continue: Option<bool>,
+    ) -> bool {
         self.steer_tx
             .send(SteerCommand {
                 text,
                 record: Some(record),
+                auto_continue,
             })
             .is_ok()
     }
@@ -211,7 +228,11 @@ fn prepare_prompt_chunks(prompt: &str) -> (String, Vec<String>) {
     (first, tagged)
 }
 
-fn push_recording_chat_notice(shared_state: &SharedAppState, dir: &std::path::Path) {
+fn push_recording_chat_notice(
+    shared_state: &SharedAppState,
+    conversation_id: &str,
+    dir: &std::path::Path,
+) {
     let mp4_path = dir.join("recording.mp4");
     let h264_path = dir.join("video.h264");
     let mp4_bytes = mp4_path.metadata().map(|m| m.len()).unwrap_or(0);
@@ -229,7 +250,7 @@ fn push_recording_chat_notice(shared_state: &SharedAppState, dir: &std::path::Pa
         "mp4_bytes": mp4_bytes,
         "h264_bytes": h264_bytes,
     });
-    shared_state.push_agent_message("recording", payload.to_string());
+    shared_state.push_agent_message_for(conversation_id, "recording", payload.to_string());
 }
 
 pub async fn run_session(
@@ -243,13 +264,18 @@ pub async fn run_session(
 ) -> SessionSummary {
     let t_start = Instant::now();
     let mut summary = SessionSummary::default();
+    let conv_id = if cfg.conversation_id.trim().is_empty() {
+        shared_state.current_conversation_id()
+    } else {
+        cfg.conversation_id.clone()
+    };
 
     let emit = |ev: UiEvent| {
         let _ = ui_tx.send(ev);
     };
 
     emit(UiEvent::Connecting("Loading account pool…".to_string()));
-    shared_state.set_live_status("Connecting", None, None);
+    shared_state.set_live_status_for(&conv_id, "Connecting", None, None);
 
     // Pull candidate accounts from the managed pool, or fall back to ~/.codex/auth.json
     let (candidates, auto_refresh, proxy_override): (Vec<StoredAccount>, bool, Option<String>) = {
@@ -278,7 +304,7 @@ pub async fn run_session(
             Err(e) => {
                 logx::error("AUTH", &e);
                 emit(UiEvent::Error(e.clone()));
-                shared_state.set_live_status("Error", None, None);
+                shared_state.set_live_status_for(&conv_id, "Error", None, None);
                 summary.error = Some(e);
                 return summary;
             }
@@ -296,7 +322,7 @@ pub async fn run_session(
             if hwnd.is_null() {
                 let msg = format!("Target window not found: {}", title);
                 emit(UiEvent::Error(msg.clone()));
-                shared_state.set_live_status("Error", None, None);
+                shared_state.set_live_status_for(&conv_id, "Error", None, None);
                 summary.error = Some(msg);
                 return summary;
             }
@@ -318,14 +344,16 @@ pub async fn run_session(
                 &format!("Attached HWND {:p} '{}' ({}x{})", hwnd, title, ww, hh),
             );
             (Some(hwnd as usize), 0, 0, ww, hh, Some(title.clone()))
-        } else if let Some(bound) = shared_state.target.current() {
+        } else if let Some(bound) = shared_state.target.current_for(&conv_id) {
             let ww = bound.client_w.max(1);
             let hh = bound.client_h.max(1);
             logx::info(
                 "WIN",
                 &format!(
-                    "Using bound target HWND 0x{:X} '{}' (client={}x{}, mode={}, effective={})",
+                    "Session {} using bound target HWND 0x{:X} [{}] '{}' (client={}x{}, mode={}, effective={})",
+                    conv_id,
                     bound.hwnd,
+                    bound.exe_name,
                     bound.title,
                     ww,
                     hh,
@@ -366,7 +394,7 @@ pub async fn run_session(
             Ok(rec) => {
                 let dir_str = rec.dir().to_string_lossy().to_string();
                 summary.debug_record_dir = Some(dir_str.clone());
-                shared_state.set_recording_status(Some(dir_str));
+                shared_state.set_recording_status_for(&conv_id, Some(dir_str));
                 rec.record_event(
                     "session.start",
                     json!({
@@ -384,18 +412,19 @@ pub async fn run_session(
             }
             Err(e) => {
                 logx::warn("REC", &format!("Recorder failed to start: {}", e));
-                shared_state.set_recording_status(None);
+                shared_state.set_recording_status_for(&conv_id, None);
                 None
             }
         }
     } else {
-        shared_state.set_recording_status(None);
+        shared_state.set_recording_status_for(&conv_id, None);
         None
     };
     let recorder = LiveRecorder::new(initial_recorder);
 
     struct RecordingCleanupGuard {
         shared: Arc<SharedAppState>,
+        conv_id: String,
         recorder: LiveRecorder,
     }
     impl Drop for RecordingCleanupGuard {
@@ -404,11 +433,12 @@ pub async fn run_session(
                 self.recorder
                     .finalize_sync(json!({ "interrupted": true }));
             }
-            self.shared.set_recording_status(None);
+            self.shared.set_recording_status_for(&self.conv_id, None);
         }
     }
     let _rec_guard = RecordingCleanupGuard {
         shared: shared_state.clone(),
+        conv_id: conv_id.clone(),
         recorder: recorder.clone(),
     };
 
@@ -418,7 +448,7 @@ pub async fn run_session(
         Err(e) => {
             logx::error("RTC", &e);
             emit(UiEvent::Error(e.clone()));
-            shared_state.set_live_status("Error", None, None);
+            shared_state.set_live_status_for(&conv_id, "Error", None, None);
             summary.error = Some(e);
             return summary;
         }
@@ -439,7 +469,7 @@ pub async fn run_session(
         Err(e) => {
             logx::error("RTC", &e);
             emit(UiEvent::Error(e.clone()));
-            shared_state.set_live_status("Error", None, None);
+            shared_state.set_live_status_for(&conv_id, "Error", None, None);
             summary.error = Some(e);
             return summary;
         }
@@ -456,7 +486,7 @@ pub async fn run_session(
 
     if stop_flag.load(Ordering::Relaxed) {
         emit(UiEvent::Finished("Cancelled".to_string()));
-        shared_state.set_live_status("Idle", None, None);
+        shared_state.set_live_status_for(&conv_id, "Idle", None, None);
         return summary;
     }
 
@@ -504,7 +534,7 @@ pub async fn run_session(
                 let msg = e.message().to_string();
                 logx::error("HTTP", &msg);
                 emit(UiEvent::Error(msg.clone()));
-                shared_state.set_live_status("Error", None, None);
+                shared_state.set_live_status_for(&conv_id, "Error", None, None);
                 summary.error = Some(msg);
                 return summary;
             }
@@ -519,7 +549,7 @@ pub async fn run_session(
         for (idx, mut acct) in candidates.into_iter().enumerate() {
             if stop_flag.load(Ordering::Relaxed) {
                 emit(UiEvent::Finished("Cancelled".to_string()));
-                shared_state.set_live_status("Idle", None, None);
+                shared_state.set_live_status_for(&conv_id, "Idle", None, None);
                 return summary;
             }
             let label = acct.display_name();
@@ -563,7 +593,7 @@ pub async fn run_session(
                 format!("Connecting ({})…", label)
             };
             emit(UiEvent::Connecting(step_msg));
-            shared_state.set_live_status("Connecting", Some(label.clone()), None);
+            shared_state.set_live_status_for(&conv_id, "Connecting", Some(label.clone()), None);
 
             let codex_auth = acct.to_codex_auth();
             match signaling::exchange_offer(
@@ -662,7 +692,7 @@ pub async fn run_session(
             Some(ans) => (ans, chosen_label, chosen_auth),
             None => {
                 emit(UiEvent::Error(last_err.clone()));
-                shared_state.set_live_status("Error", None, None);
+                shared_state.set_live_status_for(&conv_id, "Error", None, None);
                 summary.error = Some(last_err);
                 return summary;
             }
@@ -682,7 +712,7 @@ pub async fn run_session(
     if let Err(e) = rtc.set_answer_sdp(&answer.sdp) {
         logx::error("RTC", &e);
         emit(UiEvent::Error(e.clone()));
-        shared_state.set_live_status("Error", Some(active_acct_label), None);
+        shared_state.set_live_status_for(&conv_id, "Error", Some(active_acct_label), None);
         summary.error = Some(e);
         return summary;
     }
@@ -723,7 +753,7 @@ pub async fn run_session(
                             let msg = format!("Session error: {}", em);
                             logx::error("RTC", &msg);
                             emit(UiEvent::Error(msg.clone()));
-                            shared_state.set_live_status("Error", Some(active_acct_label), None);
+                            shared_state.set_live_status_for(&conv_id, "Error", Some(active_acct_label), None);
                             summary.error = Some(msg);
                             return summary;
                         }
@@ -735,7 +765,7 @@ pub async fn run_session(
                 let msg = "WebRTC channel closed before session.created".to_string();
                 logx::error("RTC", &msg);
                 emit(UiEvent::Error(msg.clone()));
-                shared_state.set_live_status("Error", Some(active_acct_label), None);
+                shared_state.set_live_status_for(&conv_id, "Error", Some(active_acct_label), None);
                 summary.error = Some(msg);
                 return summary;
             }
@@ -746,14 +776,19 @@ pub async fn run_session(
         let msg = "Timed out waiting for session.created".to_string();
         logx::error("RTC", &msg);
         emit(UiEvent::Error(msg.clone()));
-        shared_state.set_live_status("Error", Some(active_acct_label), None);
+        shared_state.set_live_status_for(&conv_id, "Error", Some(active_acct_label), None);
         summary.error = Some(msg);
         return summary;
     }
 
     summary.session_id = session_id.clone();
     recorder.update_meta(session_id.clone(), Some(active_acct_label.clone()));
-    shared_state.set_live_status("Live", Some(active_acct_label.clone()), session_id.clone());
+    shared_state.set_live_status_for(
+        &conv_id,
+        "Live",
+        Some(active_acct_label.clone()),
+        session_id.clone(),
+    );
     emit(UiEvent::Live {
         session_id: session_id.clone().unwrap_or_default(),
         status: format!("Live · {}", active_acct_label),
@@ -781,6 +816,14 @@ pub async fn run_session(
         );
     }
 
+    // Engage background hook input lock ONLY once Skydive session is live and starting to operate;
+    // the RAII guard automatically releases all keys and unlocks the game whenever the session stops.
+    let _session_input_lock = if target_hwnd.is_some() {
+        shared_state.target.acquire_session_lock(&conv_id)
+    } else {
+        None
+    };
+
     // Shared cursor tracking (used in PrintWindow test mode) + inspect keyframe flag
     let cursor_ax = Arc::new(AtomicI32::new(cfg.width / 2));
     let cursor_ay = Arc::new(AtomicI32::new(cfg.height / 2));
@@ -803,13 +846,13 @@ pub async fn run_session(
         },
         force_kf.clone(),
         recorder.clone(),
-        Some(shared_state.latest_frame.clone()),
+        Some(shared_state.latest_frame_slot_for(&conv_id)),
     ) {
         Ok(v) => v,
         Err(e) => {
             logx::error("VIDEO", &e);
             emit(UiEvent::Error(e.clone()));
-            shared_state.set_live_status("Error", Some(active_acct_label), None);
+            shared_state.set_live_status_for(&conv_id, "Error", Some(active_acct_label), None);
             summary.error = Some(e);
             return summary;
         }
@@ -836,6 +879,7 @@ pub async fn run_session(
     let ui_tx_w = ui_tx.clone();
     let stop_w = stop_flag.clone();
     let shared_w = shared_state.clone();
+    let conv_id_w = conv_id.clone();
     let rec_exec = recorder.clone();
     let hwnd_addr = target_hwnd;
     let cax_w = cursor_ax.clone();
@@ -860,6 +904,12 @@ pub async fn run_session(
             stop_w.clone(),
         );
         while let Ok(batch) = cmd_rx.recv() {
+            let batch_hook = if hwnd_addr.is_some() {
+                shared_w.target.current_hook_for(&conv_id_w)
+            } else {
+                None
+            };
+            executor.set_bg_hook(batch_hook);
             let mut results = Vec::with_capacity(batch.len());
             let mut batch_aborted = false;
             for rc in batch {
@@ -931,10 +981,10 @@ pub async fn run_session(
                         *g = Some(note.clone());
                     }
                     note_seq_w.fetch_add(1, Ordering::Relaxed);
-                    shared_w.update_live_metrics(None, Some(note.clone()));
+                    shared_w.update_live_metrics_for(&conv_id_w, None, Some(note.clone()));
                     let _ = ui_tx_w.send(UiEvent::AiMessage(note));
                 } else if !outcome.summary.ends_with("()") {
-                    shared_w.update_live_metrics(None, Some(outcome.summary.clone()));
+                    shared_w.update_live_metrics_for(&conv_id_w, None, Some(outcome.summary.clone()));
                     let _ = ui_tx_w.send(UiEvent::ActionUpdate(outcome.summary.clone()));
                 }
                 let failed_or_interrupted =
@@ -957,6 +1007,7 @@ pub async fn run_session(
                 }
                 std::thread::sleep(Duration::from_millis(55));
             }
+            executor.set_bg_hook(None);
             if !results.is_empty() {
                 let ack = build_command_results_json(&results);
                 let ok = rtc_w.send_json(&ack);
@@ -973,7 +1024,11 @@ pub async fn run_session(
                 );
             }
         }
+        if hwnd_addr.is_some() {
+            executor.set_bg_hook(shared_w.target.current_hook_for(&conv_id_w));
+        }
         executor.release_all();
+        executor.set_bg_hook(None);
     });
 
     let mut accumulator = CommandAccumulator::default();
@@ -989,7 +1044,15 @@ pub async fn run_session(
     // it stays silent for `idle_stop_secs`.
     let watchdog_auth = active_auth.clone();
     let watchdog_proxy = proxy_override.clone();
-    let idle_continue = Duration::from_secs(cfg.idle_continue_secs);
+    let mut auto_continue_enabled = cfg
+        .auto_continue_override
+        .unwrap_or(cfg.idle_continue_secs > 0);
+    let effective_continue_secs = if cfg.idle_continue_secs > 0 {
+        cfg.idle_continue_secs
+    } else {
+        15
+    };
+    let idle_continue = Duration::from_secs(effective_continue_secs);
     let idle_stop = Duration::from_secs(cfg.idle_stop_secs);
     let mut idle_tick = tokio::time::interval(Duration::from_secs(1));
     idle_tick.tick().await;
@@ -1032,7 +1095,8 @@ pub async fn run_session(
                 // 15s idle timeout or paying for a classifier call. A 2s settle keeps us from cutting in
                 // while the model is still streaming the rest of its turn.
                 let seq = note_seq.load(Ordering::Relaxed);
-                if idle_continue.as_secs() > 0
+                if auto_continue_enabled
+                    && idle_continue.as_secs() > 0
                     && seq != last_auto_seq
                     && idle >= Duration::from_secs(2)
                 {
@@ -1097,7 +1161,8 @@ pub async fn run_session(
                     break;
                 }
 
-                if idle_continue.as_secs() > 0
+                if auto_continue_enabled
+                    && idle_continue.as_secs() > 0
                     && idle >= idle_continue
                     && last_continue.map(|t| t.elapsed() >= idle_continue).unwrap_or(true)
                 {
@@ -1207,7 +1272,7 @@ pub async fn run_session(
                         "packets_sent": st.packets_sent,
                     }),
                 );
-                shared_state.update_live_metrics(Some(st.rtt_ms), None);
+                shared_state.update_live_metrics_for(&conv_id, Some(st.rtt_ms), None);
                 emit(UiEvent::Stats {
                     rtt_ms: st.rtt_ms,
                     frames_sent: st.frames_sent,
@@ -1216,6 +1281,13 @@ pub async fn run_session(
             }
             steer_opt = steer_rx.recv() => {
                 if let Some(cmd) = steer_opt {
+                    if let Some(ac) = cmd.auto_continue {
+                        auto_continue_enabled = ac;
+                        logx::info(
+                            "SESSION",
+                            &format!("Updated live auto_continue={}", auto_continue_enabled),
+                        );
+                    }
                     let trimmed = cmd.text.trim();
                     if !trimmed.is_empty() {
                         match cmd.record {
@@ -1246,6 +1318,7 @@ pub async fn run_session(
                                             }),
                                         );
                                         let shared_cb = shared_state.clone();
+                                        let conv_cb = conv_id.clone();
                                         recorder.rotate_async_with_callback(
                                             Some(new_rec),
                                             json!({
@@ -1255,12 +1328,12 @@ pub async fn run_session(
                                                 "next_recording_dir": new_dir,
                                             }),
                                             move |old_dir| {
-                                                push_recording_chat_notice(&shared_cb, &old_dir);
+                                                push_recording_chat_notice(&shared_cb, &conv_cb, &old_dir);
                                             },
                                         );
                                         force_kf.store(true, Ordering::SeqCst);
                                         summary.debug_record_dir = Some(new_dir.clone());
-                                        shared_state.set_recording_status(Some(new_dir.clone()));
+                                        shared_state.set_recording_status_for(&conv_id, Some(new_dir.clone()));
                                         logx::info("REC", &format!("Rotated live recording -> {}", new_dir));
                                     }
                                     Err(e) => {
@@ -1270,6 +1343,7 @@ pub async fn run_session(
                             }
                             Some(false) if !cfg.debug_mode && recorder.is_active() => {
                                 let shared_cb = shared_state.clone();
+                                let conv_cb = conv_id.clone();
                                 recorder.rotate_async_with_callback(
                                     None,
                                     json!({
@@ -1277,10 +1351,10 @@ pub async fn run_session(
                                         "session_id": session_id,
                                     }),
                                     move |old_dir| {
-                                        push_recording_chat_notice(&shared_cb, &old_dir);
+                                        push_recording_chat_notice(&shared_cb, &conv_cb, &old_dir);
                                     },
                                 );
-                                shared_state.set_recording_status(None);
+                                shared_state.set_recording_status_for(&conv_id, None);
                                 logx::info("REC", "Stopped temporary chat recording (record toggle off)");
                             }
                             _ => {}
@@ -1408,19 +1482,19 @@ pub async fn run_session(
         "finished": summary.finished,
         "error": summary.error,
     }));
-    shared_state.set_recording_status(None);
+    shared_state.set_recording_status_for(&conv_id, None);
     if let Some(dir) = finalized_dir {
-        push_recording_chat_notice(&shared_state, &dir);
+        push_recording_chat_notice(&shared_state, &conv_id, &dir);
     }
 
     if summary.finished {
-        shared_state.set_live_status("Done", None, None);
+        shared_state.set_live_status_for(&conv_id, "Done", None, None);
         emit(UiEvent::Finished("Done".to_string()));
     } else if stop_flag.load(Ordering::Relaxed) {
-        shared_state.set_live_status("Stopped", None, None);
+        shared_state.set_live_status_for(&conv_id, "Stopped", None, None);
         emit(UiEvent::Finished("Stopped".to_string()));
     } else {
-        shared_state.set_live_status("Disconnected", None, None);
+        shared_state.set_live_status_for(&conv_id, "Disconnected", None, None);
         emit(UiEvent::Finished("Disconnected".to_string()));
     }
     summary

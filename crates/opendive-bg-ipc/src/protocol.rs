@@ -59,6 +59,44 @@ pub const HOOK_BIT_GET_ASYNC_KEY_STATE: u32 = 1 << 8;
 pub const HOOK_BIT_GET_KEY_STATE: u32 = 1 << 9;
 pub const HOOK_BIT_GET_KEYBOARD_STATE: u32 = 1 << 10;
 pub const HOOK_BIT_WNDPROC_SUBCLASS: u32 = 1 << 11;
+pub const HOOK_BIT_GET_RAW_INPUT_DATA: u32 = 1 << 12;
+
+/// High-32-bit sentinel tag (`"ODRI"`) embedded into synthetic `WM_INPUT` `HRAWINPUT` (`LPARAM`)
+/// handles posted by the OpenDive host and decoded by `opendive_hook.dll`'s `GetRawInputData` detour.
+pub const SYNTHETIC_HRAWINPUT_TAG: u64 = 0x4F44_5249_0000_0000;
+
+/// Number of lock-free slots in [`SharedBgState::raw_key_ring`] (must be a power of two).
+pub const RAW_KEY_RING_LEN: usize = 64;
+
+/// Win32 `RAWKEYBOARD::Flags` bits.
+pub const RI_KEY_MAKE: u16 = 0x0000;
+pub const RI_KEY_BREAK: u16 = 0x0001;
+pub const RI_KEY_E0: u16 = 0x0002;
+
+/// Win32 `WM_KEYDOWN` / `WM_KEYUP` message identifiers.
+pub const WM_KEYDOWN_MSG: u32 = 0x0100;
+pub const WM_KEYUP_MSG: u32 = 0x0101;
+
+/// Returns `Some(slot_index)` if `lparam` is a synthetic `HRAWINPUT` handle produced by OpenDive.
+#[inline]
+pub fn decode_synthetic_raw_input(lparam: isize) -> Option<usize> {
+    let raw = lparam as usize as u64;
+    if (raw & 0xFFFF_FFFF_0000_0000) == SYNTHETIC_HRAWINPUT_TAG {
+        Some((raw & 0xFFFF_FFFF) as usize & (RAW_KEY_RING_LEN - 1))
+    } else {
+        None
+    }
+}
+
+/// Lock-free slot describing a single synthetic `WM_INPUT` keyboard event.
+#[repr(C)]
+pub struct RawKeySlot {
+    pub seq: AtomicU32,
+    pub vkey: AtomicU32,
+    pub make_code: AtomicU32,
+    pub flags: AtomicU32,
+    pub message: AtomicU32,
+}
 
 /// Default maximum heartbeat age (milliseconds) before the DLL watchdog disables hooks.
 pub const DEFAULT_HEARTBEAT_MAX_AGE_MS: u64 = 5_000;
@@ -112,6 +150,8 @@ pub struct SharedBgState {
     pub hook_status: AtomicU32,
     pub active_hooks_mask: AtomicU32,
     pub synthetic_msg_seq: AtomicU32,
+    pub raw_key_seq: AtomicU32,
+    pub raw_key_ring: [RawKeySlot; RAW_KEY_RING_LEN],
 }
 
 impl SharedBgState {
@@ -135,7 +175,16 @@ impl SharedBgState {
         self.heartbeat_ms.store(now_unix_ms(), Ordering::Relaxed);
         self.hook_status.store(HOOK_STATUS_INIT, Ordering::Relaxed);
         self.active_hooks_mask.store(0, Ordering::Relaxed);
-        self.synthetic_msg_seq.store(0, Ordering::Release);
+        self.synthetic_msg_seq.store(0, Ordering::Relaxed);
+        self.raw_key_seq.store(0, Ordering::Relaxed);
+        for slot in &self.raw_key_ring {
+            slot.seq.store(0, Ordering::Relaxed);
+            slot.vkey.store(0, Ordering::Relaxed);
+            slot.make_code.store(0, Ordering::Relaxed);
+            slot.flags.store(0, Ordering::Relaxed);
+            slot.message.store(0, Ordering::Relaxed);
+        }
+        std::sync::atomic::fence(Ordering::Release);
     }
 
     /// Validates that `magic` and `version` match the expected protocol header.
@@ -252,6 +301,40 @@ impl SharedBgState {
         self.synthetic_msg_seq
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1)
+    }
+
+    /// Writes a synthetic keyboard Raw Input event into [`Self::raw_key_ring`] and returns
+    /// the tagged synthetic `HRAWINPUT` (`LPARAM`) to pass to `PostMessageW(hwnd, WM_INPUT, 0, lparam)`.
+    pub fn push_raw_key(&self, vk: u16, scan_code: u16, extended: bool, key_up: bool) -> isize {
+        let seq = self.raw_key_seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let idx = (seq as usize) & (RAW_KEY_RING_LEN - 1);
+        let slot = &self.raw_key_ring[idx];
+        let mut ri_flags = if key_up { RI_KEY_BREAK } else { RI_KEY_MAKE };
+        if extended {
+            ri_flags |= RI_KEY_E0;
+        }
+        let msg = if key_up { WM_KEYUP_MSG } else { WM_KEYDOWN_MSG };
+        slot.vkey.store(vk as u32, Ordering::Relaxed);
+        slot.make_code.store((scan_code & 0xFF) as u32, Ordering::Relaxed);
+        slot.flags.store(ri_flags as u32, Ordering::Relaxed);
+        slot.message.store(msg, Ordering::Relaxed);
+        slot.seq.store(seq, Ordering::Release);
+        (SYNTHETIC_HRAWINPUT_TAG | (idx as u64)) as usize as isize
+    }
+
+    /// Reads `(vkey, make_code, flags, message)` from a ring slot previously written by [`Self::push_raw_key`].
+    #[inline]
+    pub fn read_raw_key(&self, idx: usize) -> Option<(u16, u16, u16, u32)> {
+        let slot = self.raw_key_ring.get(idx)?;
+        if slot.seq.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        Some((
+            slot.vkey.load(Ordering::Relaxed) as u16,
+            slot.make_code.load(Ordering::Relaxed) as u16,
+            slot.flags.load(Ordering::Relaxed) as u16,
+            slot.message.load(Ordering::Relaxed),
+        ))
     }
 }
 
@@ -424,7 +507,10 @@ mod tests {
         assert_eq!(offset_of!(SharedBgState, hook_status), 312);
         assert_eq!(offset_of!(SharedBgState, active_hooks_mask), 316);
         assert_eq!(offset_of!(SharedBgState, synthetic_msg_seq), 320);
-        assert_eq!(size_of::<SharedBgState>(), 328);
+        assert_eq!(offset_of!(SharedBgState, raw_key_seq), 324);
+        assert_eq!(offset_of!(SharedBgState, raw_key_ring), 328);
+        assert_eq!(size_of::<RawKeySlot>(), 20);
+        assert_eq!(size_of::<SharedBgState>(), 328 + 20 * RAW_KEY_RING_LEN);
         assert!(size_of::<SharedBgState>() <= 4096);
     }
 

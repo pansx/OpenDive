@@ -125,6 +125,7 @@ pub const WM_SIZE: UINT = 0x0005;
 pub const WM_SETFOCUS: UINT = 0x0007;
 pub const WM_CLOSE: UINT = 0x0010;
 pub const WM_SETFONT: UINT = 0x0030;
+pub const WM_INPUT: UINT = 0x00FF;
 pub const WM_KEYDOWN: UINT = 0x0100;
 pub const WM_KEYUP: UINT = 0x0101;
 pub const WM_CHAR: UINT = 0x0102;
@@ -527,10 +528,19 @@ extern "system" {
     ) -> HFONT;
 }
 
+pub const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
+
 #[link(name = "kernel32")]
 extern "system" {
     pub fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
     pub fn SetDllDirectoryW(lpPathName: *const u16) -> BOOL;
+    pub fn OpenProcess(dwDesiredAccess: DWORD, bInheritHandle: BOOL, dwProcessId: DWORD) -> HANDLE;
+    pub fn QueryFullProcessImageNameW(
+        hProcess: HANDLE,
+        dwFlags: DWORD,
+        lpExeName: *mut u16,
+        lpdwSize: *mut DWORD,
+    ) -> BOOL;
     pub fn FindFirstFileW(lpFileName: *const u16, lpFindFileData: *mut WIN32_FIND_DATAW) -> HANDLE;
     pub fn FindNextFileW(hFindFile: HANDLE, lpFindFileData: *mut WIN32_FIND_DATAW) -> BOOL;
     pub fn FindClose(hFindFile: HANDLE) -> BOOL;

@@ -9,6 +9,7 @@ use crate::input::protocol::{
     extract_str_list, now_ntp_ms, parse_point, read_i32_any, resolve_coord, ExecOutcome,
 };
 use crate::platform::win32;
+use opendive_bg_ipc::BgHookController;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +28,8 @@ pub struct CommandExecutor {
     /// Optional targeted Win32 window (uses coordinate `PostMessageW`)
     pub target_hwnd: Option<win32::HWND>,
     focused_hwnd: Option<win32::HWND>,
+    /// Optional Phase 2 native hook controller (updates virtual cursor/keys/buttons in shared memory)
+    pub bg_hook: Option<Arc<BgHookController>>,
     /// Current cursor position in *frame* coordinates (`0..frame_w`, `0..frame_h`)
     pub cur_x: i32,
     pub cur_y: i32,
@@ -62,6 +65,7 @@ impl CommandExecutor {
             screen_origin_y,
             target_hwnd,
             focused_hwnd: target_hwnd,
+            bg_hook: None,
             cur_x: frame_w / 2,
             cur_y: frame_h / 2,
             held_keys: HashSet::new(),
@@ -80,6 +84,11 @@ impl CommandExecutor {
             self.target_hwnd = next;
             self.focused_hwnd = next;
         }
+    }
+
+    /// Attach or detach the optional shared-memory background hook controller without releasing held inputs.
+    pub fn set_bg_hook(&mut self, hook: Option<Arc<BgHookController>>) {
+        self.bg_hook = hook;
     }
 
     /// Convert frame coordinate (`0..frame_w`) to OS screen coordinate.
@@ -442,6 +451,9 @@ impl CommandExecutor {
         for b in btns {
             self.send_mouse_btn(&b, false);
         }
+        if let Some(ref hook) = self.bg_hook {
+            hook.release_all();
+        }
     }
 
     pub fn held_keys_vks(&self) -> Vec<u16> {
@@ -548,6 +560,10 @@ impl CommandExecutor {
 
         if let Some(hwnd) = self.target_hwnd {
             let (cx, cy) = self.frame_to_client(hwnd, nx, ny);
+            if let Some(ref hook) = self.bg_hook {
+                hook.set_cursor(cx, cy);
+                hook.mark_synthetic_window();
+            }
             let (ch, lx, ly) = hit_child(hwnd, cx, cy);
             let lp = pack_point_lparam(lx, ly);
             let wp = held_buttons_mk_mask(&self.held_buttons);
@@ -630,6 +646,9 @@ impl CommandExecutor {
     fn do_scroll(&self, dx: i32, dy: i32) {
         if let Some(hwnd) = self.target_hwnd {
             let (cx, cy) = self.frame_to_client(hwnd, self.cur_x, self.cur_y);
+            if let Some(ref hook) = self.bg_hook {
+                hook.set_cursor(cx, cy);
+            }
             let (ch, lx, ly) = hit_child(hwnd, cx, cy);
             let mut screen_pt = win32::POINT { x: lx, y: ly };
             unsafe {
@@ -691,6 +710,11 @@ impl CommandExecutor {
         }
         if let Some(hwnd) = self.target_hwnd {
             let (cx, cy) = self.frame_to_client(hwnd, self.cur_x, self.cur_y);
+            if let Some(ref hook) = self.bg_hook {
+                hook.set_cursor(cx, cy);
+                let _ = hook.set_mouse_button(button, down);
+                hook.mark_synthetic_window();
+            }
             let (ch, lx, ly) = hit_child(hwnd, cx, cy);
             if down {
                 self.focused_hwnd = Some(ch);
@@ -819,13 +843,23 @@ impl CommandExecutor {
             return;
         }
         if let Some(dst) = self.focused_hwnd.or(self.target_hwnd) {
+            let scan = unsafe { win32::MapVirtualKeyW(vk as u32, win32::MAPVK_VK_TO_VSC) };
+            let ext = is_extended_vk(vk);
+            if let Some(ref hook) = self.bg_hook {
+                hook.set_key(vk, !key_up);
+                if let Some(raw_lp) = hook.push_raw_key(vk, (scan & 0xFF) as u16, ext, key_up) {
+                    let root_hwnd = self.target_hwnd.unwrap_or(dst);
+                    unsafe {
+                        win32::PostMessageW(root_hwnd, win32::WM_INPUT, 0, raw_lp);
+                    }
+                }
+            }
             let msg = if key_up {
                 win32::WM_KEYUP
             } else {
                 win32::WM_KEYDOWN
             };
-            let scan = unsafe { win32::MapVirtualKeyW(vk as u32, win32::MAPVK_VK_TO_VSC) };
-            let lp = build_key_lparam(scan, is_extended_vk(vk), key_up);
+            let lp = build_key_lparam(scan, ext, key_up);
             unsafe {
                 win32::PostMessageW(dst, msg, vk as usize, lp);
             }

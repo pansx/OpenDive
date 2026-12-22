@@ -366,27 +366,31 @@ async fn dispatch_ws_op(
         "input.exec" => super::exec_input_commands(state, params)
             .await
             .map_err(|(_, e)| e),
-        "input.release" => super::exec_input_release(state)
+        "input.release" => super::exec_input_release(state, params)
             .await
             .map_err(|(_, e)| e),
-        "input.state" => super::exec_input_state(state)
+        "input.state" => super::exec_input_state(state, params)
             .await
             .map_err(|(_, e)| e),
         "windows.list" => super::exec_windows_list()
             .await
             .map_err(|(_, e)| e),
-        "target.status" => Ok(super::exec_target_status(state)),
+        "target.status" => Ok(super::exec_target_status(
+            state,
+            params.get("conversation_id").and_then(Value::as_str),
+        )),
+        "target.all" => Ok(json!({ "targets": state.target.all_statuses_json() })),
         "target.bind" => super::exec_target_bind(state, params)
             .await
             .map_err(|(_, e)| e),
-        "target.unbind" => Ok(super::exec_target_unbind(state)),
+        "target.unbind" => Ok(super::exec_target_unbind(state, params)),
+        "target.lock" => Ok(super::exec_target_lock(state, params)),
         "agent.history" => {
-            let live = state.live.lock().unwrap().clone();
-            let current = state
-                .logical_session_id
-                .lock()
-                .map(|id| id.clone())
-                .unwrap_or_default();
+            let current = state.current_conversation_id();
+            let live = state.live_status_for(&current);
+            let live_sessions = state.all_live_statuses();
+            let target_status = state.target.status_json_for(&current);
+            let session_targets = state.target.all_statuses_json();
             let since_id = params.get("since_id").and_then(Value::as_u64).unwrap_or(0);
             let conv_filter = params
                 .get("conversation_id")
@@ -414,6 +418,9 @@ async fn dispatch_ws_op(
                 "conversation_id": current,
                 "sessions": sessions,
                 "live": live,
+                "live_sessions": live_sessions,
+                "target": target_status,
+                "session_targets": session_targets,
                 "messages": messages,
             }))
         }
@@ -426,6 +433,10 @@ async fn dispatch_ws_op(
             if text.is_empty() || text.chars().count() > 4000 {
                 return Err("Message must contain 1 to 4000 characters".to_string());
             }
+            let conversation_id = params
+                .get("conversation_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let skills: Vec<String> = params
                 .get("skills")
                 .and_then(Value::as_array)
@@ -440,17 +451,36 @@ async fn dispatch_ws_op(
                 .get("record")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let (attached_skills, prompt_chars) =
-                state.enqueue_web_command_with_skills(text.to_string(), &skills, record);
+            let auto_continue = params.get("auto_continue").and_then(Value::as_bool);
+            let (cid, attached_skills, prompt_chars) = state.enqueue_web_command_with_skills(
+                conversation_id,
+                text.to_string(),
+                &skills,
+                record,
+                auto_continue,
+            );
             Ok(json!({
                 "queued": true,
+                "conversation_id": cid,
                 "record": record,
+                "auto_continue": auto_continue,
                 "attached_skills": attached_skills,
                 "prompt_chars": prompt_chars,
             }))
         }
         "agent.stop" => {
-            state.request_web_stop();
+            if params.get("all").and_then(Value::as_bool) == Some(true) {
+                state.request_web_stop_for(None);
+            } else if let Some(cid) = params
+                .get("conversation_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                state.request_web_stop_for(Some(cid.to_string()));
+            } else {
+                state.request_web_stop();
+            }
             Ok(json!({ "queued": true }))
         }
         "agent.new_session" => {
@@ -472,13 +502,19 @@ async fn dispatch_ws_op(
         "recordings.list" => Ok(super::list_local_recordings(state)),
         "overview" => {
             let store = state.store.lock().unwrap();
-            let live = state.live.lock().unwrap().clone();
-            let target_status = state.target.status_json();
+            let current = state.current_conversation_id();
+            let live = state.live_status_for(&current);
+            let live_sessions = state.all_live_statuses();
+            let target_status = state.target.status_json_for(&current);
+            let session_targets = state.target.all_statuses_json();
             Ok(json!({
                 "panel_url": state.panel_url(),
                 "data_dir": store.data_dir().to_string_lossy(),
+                "conversation_id": current,
                 "live": live,
+                "live_sessions": live_sessions,
                 "target": target_status,
+                "session_targets": session_targets,
                 "settings": store.settings(),
                 "accounts": store.list_public(),
             }))

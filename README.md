@@ -6,270 +6,282 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Linux DO](https://img.shields.io/badge/Community-Linux%20DO-2563EB.svg)](https://linux.do/)
 
-**OpenDive**（二进制名 `opendive.exe`）是一款用纯 Rust 编写的高性能 **Windows 桌面**替代客户端，面向 OpenAI Skydive 实时屏幕视觉与语音计算机操控（Computer-Use）协议。内置 **CPA 兼容多账号池**（支持批量导入、同邮箱多工作空间隔离、5h/7d 实时额度监控、OAuth 自动续期与 `failover` / `round_robin` 自动切换）与本地 Web 管理面板，可直接复用本地 **Codex 账号体系**（`~/.codex/auth.json`）或导入 **CLIProxyAPI（CPA）** 凭证，编译后单文件体积约 **4 MB**。
+**OpenDive**（`opendive.exe` + 纯 Rust 用户态后台引擎 `opendive_hook.dll`）是一款面向 OpenAI Skydive 计算机操控协议的高性能 **Windows x64** 客户端与桌面自动化引擎。
 
-> **平台支持说明（Platform Support）**  
-> **OpenDive 目前仅支持 Windows（Windows 10 / 11 x64）平台**，暂不支持 macOS 与 Linux 客户端。原因在于桌面采集、键鼠输入执行、置顶悬浮窗渲染直接基于原生 Win32 API（GDI / `PrintWindow` / `WaveIn` / `SendInput` / `UpdateLayeredWindow`），且 WebRTC 媒体层依赖 Windows 版 `SkydiveRTC.dll`。核心 Rust 协议模块（多账号池、信令层、`computer.commands` 聚合器与本地 Web 面板）已保持平台解耦设计，便于未来扩展跨平台后端。
+OpenDive 的核心能力在于**真正可用的纯后台窗口操作**：你可以把游戏或桌面应用留在后台（即使被浏览器、IDE 或其他窗口完全遮挡），让一个或多个 Skydive / 外部 Agent 会话在后台独立看画面、点鼠标、敲键盘，而你照常使用自己的真实鼠标、键盘和前台屏幕办公娱乐——**不抢焦点、不占鼠标、不切窗口，并在停止时立即自动解锁，随时无缝人工介入**。
 
-> **为什么需要 OpenDive？**  
-> 官方 Windows 版 `Skydive.exe` 存在若干已知网络层问题（启动时剥离代理环境变量、底层 `FoundationNetworking` + Windows Schannel 忽略系统代理并容易在代理/TUN 环境下触发 TLS 重协商失败、无重试且吞掉全部报错仅显示 `Couldn't connect to Skydive`、无本地诊断日志）。OpenDive 使用 `rustls` + `HTTP/2` 重写了信令层与全套交互客户端，让 Codex 可用的网络环境同样能够稳定、低延迟地连接并运行 Skydive。
-
----
-
-## 核心特性
-
-- **内置本地 Web 管理面板（CPA 兼容多账号池 · 额度监控 · 自动轮换）**
-  - 纯 Rust 零依赖内嵌服务，默认监听 `http://127.0.0.1:17891`（端口占用时自动回退可用回环端口），支持浮窗一键直达或 `--panel-only` 独立启动。
-  - 支持 CPA（`CLIProxyAPI`）平铺 `codex-*.json`、官方 Codex CLI `~/.codex/auth.json`、`agent_identity` 嵌套格式、JSON 数组 / NDJSON 粘贴、多文件拖拽上传及一键扫描本机凭证目录。
-  - 按 `account_id` 实现同邮箱多工作空间隔离，支持实时查询 **5 小时 / 7 天** Codex 订阅额度、自动 OAuth 续期（含 `refresh_token` 轮换）以及 `failover` / `round_robin` / `pinned` 三种多账号调度策略。
-- **极简置顶胶囊浮窗（截屏隐身）**
-  - 纯 Rust 2D SDF 预乘 ARGB 抗锯齿渲染（`UpdateLayeredWindow`），无重型 WebView / Electron 运行时开销。
-  - 原生 Win32 无边框 `EDIT` 输入框，完整支持中英文输入法（IME）、粘贴、回车启动及运行中实时文字纠偏（`input.text.append`）。
-  - 点击浮窗右侧**滑块设置图标**（或右键浮窗）一键在浏览器打开本地管理面板。
-  - 浮窗与输入框均正常参与系统截屏、录屏与远程桌面画面，不做任何采集排除处理。
-  - 实时显示 AI 语音/文字反馈（`ink` / `label` / `confirm`）、连接 RTT 延迟与错误原因，一键 `Retry`，双击底部状态栏直接打开本地诊断日志。
-- **高可靠 `rustls` HTTP/2 信令**
-  - 自动读取 `HTTPS_PROXY` / `ALL_PROXY` / `HTTP_PROXY` 及 Windows WinINet 系统代理注册表，并可在面板中配置代理覆盖或 `direct` 强制直连。
-  - 直连强制 IPv4 绑定避免 Fake-IP TUN / IPv6 黑洞卡顿；支持本地代理 150 ms TCP 探测、3.5 s 快速故障切换与 HTTP/1.1 回退。
-  - 完整输出 `Error::source()` 错误链（自动对 `Bearer` 令牌脱敏）。
-- **低延迟实时音视频流**
-  - **视频**：原生 Win32 GDI 桌面采集（及用于自动化测试的 `PrintWindow` 窗口采集）→ 常驻 `ffmpeg` H.264 Baseline 零延迟编码 → `SkydiveRTC.dll`，完整响应 RTCP PLI 与 `inspect` 关键帧请求。
-  - **语音**：Win32 `WaveIn` 48 kHz 单声道 16-bit PCM 采集，严格采用 `8 × 960` 采样（20 ms）FIFO 环形队列，精确对齐 `skydive_rtc_audio_v2` 的 `int16` 采样计数 ABI，支持随时开麦/静音与实时音量脉冲动画。
-- **完整 `computer.commands` 执行引擎**
-  - 流式 `begin` / `delta` / `ready` / `cancelled` 指令聚合器与 NTP 毫秒时间戳闭环回传（`computer.command.results`）。
-  - 支持 `move`、`click`、`double_click`、`right_click`、`middle_click`、`drag`、`scroll`、`text`（完整 UTF-16 Unicode 含中文）、`press`、`hotkey`、`hold`、`release`、`sleep`、`wait`、`inspect`、`confirm`、`stop` / `hangup` / `task.finish`、`ink` / `label` 等全套协议指令。
+> **平台支持说明**  
+> OpenDive 仅支持 **Windows 10 / 11（64 位 x64）**，底层依赖原生 Win32 API、Windows Graphics Capture (WGC)、`SkydiveRTC.dll` 以及 64 位纯 Rust 用户态 `opendive_hook.dll`。
 
 ---
 
-## 多账号池、额度监控与自动轮换（Local Web Panel & Multi-Account Pool）
+## 核心亮点：为什么选择 OpenDive 做后台操作？
 
-OpenDive 内置了单文件自包含的本地 Web 管理面板，默认地址为 `http://127.0.0.1:17891`。可通过以下任一方式打开或运行：
-
-- **浮窗入口**：点击置顶胶囊浮窗右侧的**滑块设置图标**，或在浮窗空白区域**单击鼠标右键**，即可自动拉起默认浏览器打开面板。
-- **命令行入口**：
-  - `opendive.exe --panel`：启动浮窗的同时自动在浏览器打开管理面板。
-  - `opendive.exe --panel-only`：仅运行本地 Web 管理面板（不启动浮窗），可配合 `--panel` 自动打开浏览器。
-  - `opendive.exe --panel-port <PORT>`：自定义本机监听端口（默认 `17891`；若端口被占用则自动回退到可用回环端口）。
-
-### 1. 支持的导入来源与凭证格式（Import Sources & Formats）
-
-首次启动且本地账号池为空时，OpenDive 会静默检测并自动从 `~/.codex/auth.json` 初始化默认账号。此后可通过面板随时批量导入以下格式：
-
-| 导入格式 / 来源 | 结构特征与说明 |
-| --- | --- |
-| **CLIProxyAPI（CPA）平铺格式** | `codex-*.json`，包含 `type: "codex"`（及 `openai` / `chatgpt` / `skydive`）以及顶层 `access_token`、`refresh_token`、`account_id`、`email` 等字段 |
-| **官方 Codex CLI 嵌套格式** | `~/.codex/auth.json`，`tokens` 对象内嵌 `access_token`、`refresh_token`、`id_token`、`account_id` |
-| **CPA `agent_identity` 嵌套格式** | 包含 `agent_identity` 与 `tokens` 字段的嵌套结构 |
-| **批量集合格式** | JSON 数组（`[...]`）、包装对象（`{"accounts": [...]}` / `{"items": [...]}`）以及 **NDJSON**（每行一条独立 JSON） |
-| **多文件拖拽 / 多选上传** | 直接将多个 `.json` 凭证文件拖入面板上传区或点击多选导入，同时支持文本框直接粘贴 |
-| **一键本机扫描** | 一键扫描 `~/.codex/auth.json` 与 `~/.cli-proxy-api/*.json`，也支持在面板中输入自定义目录或单文件路径扫描（自动过滤非 Codex 通道如 `claude` / `gemini`） |
-
-### 2. 同邮箱多工作空间隔离（Multi-Workspace Isolation）
-
-- 账号池以 **`account_id`**（及 `chatgpt_account_id` / JWT Claims 中的账号 ID）作为主去重键：当同一邮箱对应多个不同的 Team / Workspace 账号时，只要各自的 `account_id` 不同，导入后会自动隔离为多条独立记录，互不覆盖。
-- 仅当新旧凭证任意一方缺少 `account_id` 时，才会回退按 `email`（忽略大小写）或相同的 `access_token` 进行合并更新。
-
-### 3. 实时 5 小时 / 7 天额度监控与 OAuth 自动续期
-
-- **实时额度查询（`wham/usage`）**：支持在面板中对单个账号或一键对全部启用账号调用 `GET https://chatgpt.com/backend-api/wham/usage`，实时展示 **5 小时窗口（Primary）与 7 天窗口（Secondary）的使用率进度条、重置倒计时、套餐类型及是否触及限额（`limit_reached` / `allowed`）**。
-- **自动 OAuth Token 续期（支持 `refresh_token` 轮换）**：当开启自动续期且账号包含 `refresh_token` 时，客户端会通过 `https://auth.openai.com/oauth/token` 自动换取新的 `access_token`、轮换保存新 `refresh_token` 与 `id_token` 并刷新 JWT 过期时间：
-  - **会话前主动续期**：检测到待使用账号的 `access_token` 为空或已过期（距过期不足 30 秒）时先自动续期。
-  - **401 响应式续期**：在信令握手或额度查询返回 `HTTP 401` 时自动刷新凭证并立即重试一次。
-
-### 4. 多账号路由与自动轮换策略（Routing & Rotation Modes）
-
-可在管理面板的「会话与网络参数」中热切换以下三种调度模式（实时持久化到 `%APPDATA%\OpenDive\settings.json`，新会话立即生效）：
-
-| 策略模式 | 调度与故障切换行为 |
-| --- | --- |
-| **`failover`（默认，故障切换）** | 优先使用当前设为默认的账号，其余健康启用账号按池内顺序作为备选。若某账号在信令阶段遭遇 **`HTTP 429` 限流**，会自动将其置入 **15 分钟冷却（Cooldown）** 并无缝切换至下一个健康账号；遭遇 **`HTTP 401`** 则先自动 OAuth 续期重试，若仍失败则继续故障切换。 |
-| **`round_robin`（多账号轮询）** | 维护持久化轮询游标（`rr_cursor`），在所有已启用且健康（未冷却、未触及额度上限）的账号间按顺序轮流发起每次会话，同样保留 429 自动冷却与 401 续期/容错切换能力。 |
-| **`pinned`（锁定单账号）** | 严格固定使用选定的默认账号（仅当默认账号存在且处于启用状态时），不自动切换至账号池中的其他账号（仍支持自动 OAuth 续期）。 |
-
-> 当账号池中所有启用账号均处于冷却或限额状态时，调度器会自动回退到全部启用账号列表尝试连接，避免彻底阻断。
-
-### 5. 本地安全与持久化设计（Local Security & Persistence）
-
-- **仅限回环监听**：管理服务严格绑定 `127.0.0.1`，绝不监听 `0.0.0.0` 或对外暴露端口。
-- **防 DNS Rebinding 与跨站保护**：后端强制校验 HTTP `Host` 请求头（仅放行 `127.0.0.1[:port]` / `localhost[:port]`）与 `Origin` 请求头，任何外部站点发起的跨源或重绑定请求一律返回 `HTTP 403`；同时统一附带 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY` 安全响应头。
-- **前端永不回显明文 Token**：所有 Web API 响应（`PublicAccountView`）仅输出脱敏预览 `token_preview`（前 6 位 + `…` + 后 4 位）与 `has_refresh_token` 布尔状态，绝不向浏览器或日志泄漏明文 `access_token`、`refresh_token` 或 `id_token`。
-- **本地存储路径**：账号池与热生效配置默认保存在 `%APPDATA%\OpenDive\`（`accounts.json`、`settings.json`，可通过 `OPENDIVE_HOME` 环境变量自定义目录）；从面板删除账号仅移除 OpenDive 本地池记录，不会删除 `~/.codex/auth.json` 或 CPA 原始文件。
+- **纯后台抓帧 + 后台键鼠（不抢焦点、不被遮挡）**
+  - **视觉采集**：基于 **Windows Graphics Capture (WGC)** 直接抓取目标窗口 GPU 合成帧（不可用时自动平滑回退 `PrintWindow(PW_RENDERFULLCONTENT)`），即使窗口被其他应用完全遮挡也能清晰采集 DX11/DX12/OpenGL/Vulkan 与常规桌面画面。
+  - **输入注入**：内置 **零注入消息模式（`wgc_msg`）** 与 **完整纯 Rust Hook 模式（`native_hook`）**，覆盖传统 Win32 控件、Electron/浏览器、以及通过 `GetAsyncKeyState` / `GetCursorPos` / **Raw Input (`WM_INPUT` + `GetRawInputData`)** 轮询输入的 64 位现代游戏。
+- **按需动态加锁 & 自动解锁（随时人工介入不卡手）**
+  - 绑定后台窗口后，Hook 默认处于 **待命透传态（`FLAG_ACTIVE = 0`）**，完全不锁定原生键鼠；
+  - 仅在 **Skydive 正在执行任务**、**测试沙盒交互期间** 或 **API 执行单批键鼠指令期间** 自动开启输入锁；
+  - **点击确认、停止会话、任务完成、闲置超时、报错断线或关闭弹窗时立刻释放所有虚拟按键并解除锁定**，人工随时可以切回窗口接管；另有 5 秒心跳看门狗防止异常残留。
+- **多会话并发 · 每窗口独立隔离**
+  - 每个逻辑对话（`conversation_id`）独立绑定不同 `HWND`，各自拥有独立的 WGC 抓帧器、输入路由、直播帧缓存、录像文件与对话历史；
+  - 支持同时并发运行多个后台窗口会话，互不串扰（仅前台全屏桌面会话之间互斥）。
+- **可视化窗口绑定 & 8 FPS 实时交互测试沙盒**
+  - 聊天界面支持按 **进程文件名（`exe_name`）与窗口标题** 实时检索当前所有顶层 `HWND`；
+  - 选中窗口后进入 3 选项卡模式选择（前台全屏 / 零注入后台 / 完整 Hook 后台），即刻以浏览器可视区 **80% 等比缩放 + 8 FPS 零压缩 BMP** 展示实时画面，支持直接在画布上点击、拖拽、滚轮（自动换算为缩放前 1:1 真实坐标）以及全键盘透传验证，确认后立即解锁进入待命。
+- **外部 Agent 监督闭环（HTTP + 低延迟 WebSocket）**
+  - 内置 `http://127.0.0.1:17891` 与 `ws://127.0.0.1:17891/ws` 接口，开放零拷贝取帧、单点/批量取色、区域找色、常驻 **PaddleOCR** 文字识别、全量后台/前台键鼠直调、实时轨迹订阅与插话纠偏（详见 [AGENTS.md](AGENTS.md)）。
+- **开箱即用的多账号池、录像与 Token 控制**
+  - 内置 CPA（`CLIProxyAPI`）/ Codex 多账号池（同邮箱多工作空间隔离、5h/7d 额度监控、OAuth 自动续期、`failover`/`round_robin`/`pinned` 轮换）、按会话开关「**自动继续**」（默认关闭，短任务省 Token）与一键 **录像模式**（自动封装 MP4 并在聊天内支持预览、下载与资源管理器定位）。
 
 ---
 
-## 目录结构
+## 后台操作架构与实现原理
+
+OpenDive 采用 Rust Workspace 多 Crate 架构，将主程序（`opendive`）、共享内存 IPC 控制器（`crates/opendive-bg-ipc`）与注入式用户态 Hook 动态库（`crates/opendive-hook`）清晰解耦：
 
 ```text
-opendive/
-├── Cargo.toml
-├── LICENSE
-├── README.md
+┌────────────────────────────────────────────────────────────────────────────┐
+│                           OpenDive 主进程 (opendive.exe)                    │
+│  WebUI 聊天 / 8FPS 交互沙盒 / Skydive 多会话并发 / HTTP + WS 外部监督 API    │
+└───────────┬──────────────────────────────────────────────┬─────────────────┘
+            │ Per-Session TargetManager (按 conversation_id 隔离)             │
+            ▼                                              ▼
+┌───────────────────────────┐                ┌───────────────────────────────┐
+│   后台视觉采集 (WGC)       │                │   后台输入执行 (CommandExecutor) │
+│ • Windows Graphics Capture│                │ • wgc_msg: 修复版 PostMessageW│
+│ • 回退 PrintWindow(FULL)  │                │ • native_hook: BgHookController│
+│ • 1280×720 推流 / 24b BMP │                │   + 共享内存 SharedBgState    │
+└───────────────────────────┘                └───────────────┬───────────────┘
+                                                             │ 无锁原子写 + 500ms 心跳
+                                                             ▼
+                                             ┌───────────────────────────────┐
+                                             │  目标 64 位进程 (opendive_hook) │
+                                             │ • 13 项 user32 MinHook 掩码    │
+                                             │   0x1FFF (焦点/光标/按键/Raw)  │
+                                             │ • WndProc 子类化消息过滤       │
+                                             │ • 5s 看门狗失联自动安全卸载    │
+                                             └───────────────────────────────┘
+```
+
+### 1. 四种目标运行模式对比
+
+| 模式 | 画面采集 | 键鼠注入方式 | 是否注入 DLL | 典型适用目标 |
+| --- | --- | --- | --- | --- |
+| **`auto`**（推荐默认） | WGC → `PrintWindow` | 64 位进程优先 `native_hook`，32 位或无权限自动回退 `wgc_msg` | 按需自动 | 绝大多数后台窗口 |
+| **`native_hook`** | WGC → `PrintWindow` | 共享内存虚拟态 + 13 项 user32 Hook（含 `GetRawInputData`）+ `PostMessageW` / 合成 `WM_INPUT` | 是（纯用户态 x64） | DX11/DX12/OpenGL/Vulkan 游戏、DirectInput/Raw Input 游戏、失焦即暂停的桌面程序 |
+| **`wgc_msg`** | WGC → `PrintWindow` | 修复版 `PostMessageW`（客户区缩放、`MK_*` 掩码、硬件扫描码 `lParam`、`ClientToScreen` 滚轮） | 否（零注入） | 记事本、浏览器、Electron、常规 Win32 界面软件 |
+| **`desktop`** | GDI 全屏桌面采集 | 前台绝对坐标 `SendInput`（硬件扫描码 + UTF-16 Unicode） | 否 | 需跨多个窗口操作的整屏任务 |
+
+### 2. `native_hook` 13 项用户态 Hook 清单（`hook_mask = 0x1FFF`）
+
+`opendive_hook.dll` 在目标 64 位进程内通过 MinHook 挂接 12 个 `user32.dll` API，并对目标 `HWND` 施加第 13 项 `WndProc` 子类化过滤：
+
+| 类别 | Hook 目标 | 作用说明 |
+| --- | --- | --- |
+| **焦点伪装** | `GetForegroundWindow`、`GetActiveWindow`、`GetFocus` | 窗口在后台被遮挡时仍向目标进程返回该 `HWND`，防止游戏自动暂停或忽略输入 |
+| **虚拟光标与剪裁** | `GetCursorPos`、`ScreenToClient`、`ClipCursor`、`GetClipCursor` | 将虚拟后台坐标映射至目标窗口客户区，隔离系统真实鼠标位置与锁屏范围 |
+| **轮询按键与鼠标状态** | `GetAsyncKeyState`、`GetKeyState`、`GetKeyboardState` | 精准提供虚拟鼠标左/右/中键与 256 个虚拟键实时按下状态，适配按帧轮询引擎 |
+| **Raw Input 键盘注入** | `GetRawInputData` + `WM_INPUT` 环形队列 | 拦截通过 `RegisterRawInputDevices` 读取键盘的现代游戏，从无锁 64 槽 `raw_key_ring` 构造标准 x64 `RAWINPUT` (`RAWKEYBOARD`) 响应 |
+| **窗口消息过滤** | `WndProc` 子类化 | 拦截后台失焦通知（`WM_ACTIVATEAPP(0)`/`WM_KILLFOCUS`），在锁定期间屏蔽物理鼠键串入，同时放行 OpenDive 合成鼠标、键盘与 `WM_INPUT` 消息 |
+
+> 当 `SharedBgState.flags` 的 `FLAG_ACTIVE` 位为 `0`（待命态）时，上述全部 13 项 Hook 均会在 `< 1 µs` 内直接透传给原始 Win32 函数，对目标程序零干扰。
+
+### 3. 按需锁定与自动解锁生命周期
+
+OpenDive 对每个绑定会话维护引用计数锁（`preview_locked` + `session_locks` + `direct_locks`），彻底解决「绑定后人工无法操作窗口」的痛点：
+
+| 阶段 | Hook 状态 | `input_locked` | 行为说明 |
+| --- | --- | --- | --- |
+| **绑定完成 / 空闲待命** | 已注入（待命） | `false` | 所有 Hook 透明透传，你可直接切过去用真实键鼠游玩/操作 |
+| **打开测试沙盒并切到 `native_hook`** | 已激活（测试锁） | `true` | 在浏览器预览画布中点击、拖拽、按键直接发往后台验证 |
+| **点击测试弹窗「确认」/ 取消 / 关闭 / 刷新** | 立即切回待命 | `false` | 清空全部虚拟按键状态并解除锁定，归还人工控制权 |
+| **Skydive 会话进入 `Live` 开始执行** | RAII 自动激活 | `true` | 发送非抢焦焦点唤醒消息并接管后台键鼠执行操作 |
+| **Skydive 停止 / 完成 / 闲置 / 报错 / 断线** | RAII 自动待命 | `false` | 自动释放按键并立即解锁，方便随时人工介入 |
+| **外部调用 `POST /api/input/exec`** | 批次期间短暂激活 | `true → false` | 仅在指令列表执行瞬间加锁，返回前立即自动解锁 |
+| **解绑会话 / OpenDive 退出** | 安全卸载 | `false` | 同进程最后一个绑定会话解绑时触发 `FreeLibraryAndExitThread` 彻底卸载；主进程崩溃超过 5 秒由看门狗自动卸载 |
+
+### 4. 安全边界与适用声明
+
+- `opendive_hook.dll` 严格限定为 **纯用户态（Ring 3）本地窗口自动化机制**，不包含任何内核驱动、内存特征修改或反作弊绕过逻辑；
+- **仅适用于** 本地单机游戏、常规桌面软件、开发测试工具等 **无反作弊保护的 64 位进程**；
+- 请勿对启用了反作弊系统（如 EAC、BattlEye、Vanguard、ACE 等）的联机游戏使用 `native_hook`，请遵守对应软件与游戏的服务条款。
+
+---
+
+## WebUI 后台绑定与实时测试流程
+
+启动 OpenDive 后访问 `http://127.0.0.1:17891/`（或点击置顶悬浮窗右侧设置图标 / 右键悬浮窗）：
+
+1. **打开窗口选择器**
+   - **新会话**：在聊天区中央空白页直接点击 **「选择绑定窗口」**；
+   - **已有会话**：点击左侧会话列表名称右侧的 **绑定图标**（或顶部状态栏的绑定按钮）。
+2. **检索并选中目标窗口**
+   - 在搜索框输入 **进程文件名**（如 `sora_2nd.exe`、`notepad.exe`）或 **窗口标题关键词**，列表会实时展示 `exe_name`、标题、类名、`PID`、客户区分辨率与 `HWND`；
+   - 点击目标右侧的 **「选择（后台）」** 进入第二步（不选或点击解绑则保持前台全屏模式）。
+3. **三选项卡模式切换与 8 FPS 实时交互测试**
+   - 弹窗切换为 **「前台桌面 (`desktop`)」/「零注入后台 (`wgc_msg`)」/「完整后台 Hook (`native_hook`)」** 三个选项卡；
+   - 切换任意选项卡后，立即按浏览器可视区域 **80% 等比缩放**、以 **8 FPS** 实时显示对应采集链路下的真实画面；
+   - **直接实测**：在实时画面上点击左/右/中键、拖拽、滚动滚轮（自动换算为缩放前的 1:1 真实客户区坐标），并可直接敲击键盘（含 `F`、`ESC`、功能键、组合键）实时验证目标是否响应；
+   - **点击右下角「确认」**：保存绑定模式并**立即解除输入锁定**，之后即可在聊天框下发任务。
+4. **并发与运行控制**
+   - 左侧可随时「新建会话」并绑定另一个窗口，多个后台会话可同时点击发送并行运行；
+   - 输入框工具栏提供 **「录像模式」**（自动录制并封装 MP4，在聊天气泡内支持预览、下载与资源管理器定位）与 **「自动继续」**（默认关闭，按会话热切换，短任务不浪费 Token）。
+
+---
+
+## 外部 Agent 监督与低延迟接口
+
+OpenDive 原生支持外部 AI Agent（Codex、Claude Code、Antigravity 或自定义脚本）作为监督者，结合 Skydive 形成 **「视觉核验 + 轨迹监控 + 后台精准补刀」** 闭环：
+
+- **HTTP 基地址**：`http://127.0.0.1:17891`（请求本机务必绕过代理：`curl --noproxy '*'`）
+- **WebSocket 长连接**：`ws://127.0.0.1:17891/ws`（`TCP_NODELAY`，支持事件订阅与毫秒级取色/键鼠触发）
+
+核心能力速览：
+- **后台目标管理**：`GET /api/windows`、`POST /api/target/bind`、`POST /api/target/lock`、`POST /api/target/unbind`、`GET /api/target/status`、`GET /api/target/all`
+- **图色与 OCR**：`GET|POST /api/vision/frame`（支持 `format=png|bmp|base64`、`roi`、`save_path`）、`GET|POST /api/vision/pixel`、`POST /api/vision/find_color`、`POST /api/vision/ocr`（常驻 PaddleOCR）
+- **键鼠直调**：`POST /api/input/exec`（支持 `coord_space: frame|client|screen`）、`POST /api/input/release`、`GET /api/input/state`
+- **Agent 对话与 Skill**：`GET /api/agent/history`、`POST /api/agent/message`、`POST /api/agent/stop`、`POST /api/agent/extract-skill`、`GET /api/recordings`
+
+完整协议字段、WS `op` 列表与 `curl`/Python 调用示例请查阅 **[AGENTS.md](AGENTS.md)**。
+
+---
+
+## 多账号池、额度监控与本地安全
+
+OpenDive 保留并增强了完整的 CPA / Codex 兼容多账号池与高可靠网络层（`rustls` + HTTP/2，自动适配系统代理 / 环境变量与直连回退）：
+
+- **灵活导入**：首次启动自动检测 `~/.codex/auth.json`；支持在 Web 面板导入 CPA 平铺 `codex-*.json`、官方 Codex 嵌套 `auth.json`、`agent_identity` 结构、JSON 数组 / NDJSON、多文件拖拽上传与本机一键扫描。
+- **多工作空间与额度监控**：以 `account_id` 为主去重键实现同邮箱多工作空间隔离；实时查询 **5 小时 / 7 天** 额度进度与重置倒计时；支持 OAuth 自动续期（含 `refresh_token` 轮换）与 `failover` / `round_robin` / `pinned` 三种调度策略（429 自动 15 分钟冷却切换）。
+- **本地安全设计**：严格监听 `127.0.0.1`，强制校验 `Host`（放行回环与 `*.ts.net`）和 `Origin` 防止 DNS Rebinding；前端 API 永不回显明文 Token；本地配置存储在 `%APPDATA%\OpenDive\`（可通过 `OPENDIVE_HOME` 自定义）。
+
+---
+
+## Workspace 目录结构
+
+```text
+OpenDive/
+├── Cargo.toml                         # Rust Workspace 根配置（含 bg-ipc 与 hook 动态库）
+├── README.md                          # 本文档
+├── AGENTS.md                          # 外部 Agent 监督、后台绑定、图色/OCR 与 WS 接口指南
+├── crates/
+│   ├── opendive-bg-ipc/               # 共享内存无锁协议 SharedBgState、RawInput 环形队列与 BgHookController
+│   │   └── src/
+│   │       ├── protocol.rs            # 原子状态布局、标志位、RawInput 合成编码与 13 项 Hook 掩码
+│   │       ├── controller.rs          # x64 进程校验、DLL 注入、待命/按需加锁、500ms 心跳与卸载
+│   │       └── lib.rs
+│   └── opendive-hook/                 # 纯 Rust 64 位 cdylib -> opendive_hook.dll
+│       ├── src/
+│       │   ├── lib.rs                 # 安全 DllMain 工作线程与 100ms 看门狗自卸载
+│       │   ├── hooks.rs               # 12 项 user32 MinHook Detour（焦点/光标/按键/GetRawInputData）
+│       │   └── wndproc.rs             # WndProc 子类化过滤、失焦屏蔽与物理输入隔离
+│       └── tests/live_hook_e2e.rs     # 真实进程注入、状态伪装与安全卸载端到端测试
 ├── scripts/
-│   └── e2e_workbench.py       # 原生 Win32 端到端闭环验证工作台
+│   └── e2e_workbench.py               # 原生 Win32 端到端闭环验证工作台
 └── src/
-    ├── main.rs                # CLI 参数解析与 GUI / Headless / Panel-Only 入口
+    ├── main.rs                        # CLI 参数解析与 GUI / Headless / Panel-Only 入口
     ├── core/
-    │   ├── accounts.rs        # CPA/Codex 多账号池、JSON 导入、OAuth 续期、实时额度检测与路由切换
-    │   ├── auth.rs            # ~/.codex/auth.json 加载与 JWT Claims 解析
-    │   ├── logx.rs            # 自动脱敏（Bearer Redaction）的 UTF-8 日志器
-    │   ├── proxy.rs           # 环境变量与 Windows WinINet 注册表代理探测
-    │   └── session.rs         # 异步会话编排（WebRTC / 音视频 / 指令执行线程 / 429 与 401 自动切换）
-    ├── net/
-    │   ├── rtc.rs             # 官方 SkydiveRTC.dll 安全封装（自动定位 Appx 包）
-    │   └── signaling.rs       # rustls HTTP/2 信令客户端与快速故障切换
+    │   ├── target.rs                  # 多会话 HWND 枚举、Per-Session 绑定管理与 RAII 输入锁状态机
+    │   ├── vision.rs                  # 零拷贝直播帧/WGC 取图、取色、区域找色、常驻 PaddleOCR 与直调键鼠
+    │   ├── session.rs                 # 多会话并发编排（WebRTC / 音视频 / 指令执行 / 按需加锁 / 录像）
+    │   ├── accounts.rs                # 多账号池、OAuth 续期、实时额度与多会话状态管理
+    │   ├── auth.rs                    # ~/.codex/auth.json 解析与 JWT Claims
+    │   ├── proxy.rs                   # 环境变量与 WinINet 注册表代理探测
+    │   └── logx.rs                    # 自动脱敏（Bearer Redaction）日志器
     ├── media/
-    │   ├── audio.rs           # 48 kHz 单声道 PCM16 FIFO 麦克风实时推流
-    │   └── capture.rs         # 桌面/窗口采集 + ffmpeg H.264 管道 + 零依赖 PNG 导出
+    │   ├── wgc.rs                     # Windows Graphics Capture (WGC) 后台窗口硬件抓帧
+    │   ├── capture.rs                 # 桌面/窗口采集、ffmpeg H.264 管道与零依赖 PNG 导出
+    │   └── audio.rs                   # 48 kHz 单声道 PCM16 FIFO 麦克风推流
     ├── input/
-    │   ├── protocol.rs        # computer.commands 流式聚合器与 NTP 结果构造
-    │   ├── keymap.rs          # Windows 虚拟键映射与 SendInput / 子窗口命中
-    │   └── executor.rs        # 完整桌面键鼠/滚动/文本/注释执行引擎
+    │   ├── executor.rs                # 前台 SendInput + 后台 PostMessageW/BgHook/RawInput 双通道执行器
+    │   ├── keymap.rs                  # 全量虚拟键映射（含左右修饰键与小键盘）与扫描码打包
+    │   └── protocol.rs                # computer.commands 流式聚合与 NTP 回传
+    ├── net/
+    │   ├── rtc.rs                     # SkydiveRTC.dll 安全封装
+    │   └── signaling.rs               # rustls HTTP/2 信令客户端与快速故障切换
     ├── platform/
-    │   └── win32.rs           # 零冗余 Win32 FFI 声明
+    │   └── win32.rs                   # 原生 Win32 FFI 声明（含进程名查询与 WM_INPUT）
     ├── ui/
-    │   ├── mod.rs             # 置顶浮窗生命周期、拖拽、IME 子类化、面板入口与事件循环
-    │   └── render.rs          # 纯 Rust 2D SDF 光栅化与 GDI 亮度蒙版文字渲染
+    │   ├── mod.rs                     # 置顶胶囊浮窗、IME 输入、面板入口与事件循环
+    │   └── render.rs                  # 纯 Rust 2D SDF 光栅化渲染
     └── web/
-        ├── mod.rs             # 零依赖 127.0.0.1 HTTP/1.1 管理后端（Host/Origin 防重绑定校验）
-        └── panel.html         # 内嵌单页 Web 管理面板（亮暗自适应、CPA 导入、额度进度条）
+        ├── mod.rs                     # 127.0.0.1 HTTP/1.1 服务（含零压缩 BMP 帧、目标锁与录像流）
+        ├── ws.rs                      # 低延迟 RFC 6455 WebSocket 服务（图色/键鼠/目标/实时推送）
+        └── panel.html                 # 现代化单页 WebUI（聊天、窗口选择器、8FPS 交互测试沙盒、账号池）
 ```
 
 ---
 
-## 平台支持与运行环境（Platform Support & Requirements）
-
-### 平台支持（Platform Support）
-
-- **当前支持**：**仅支持 Windows（Windows 10 / 11 x64）**。
-- **暂不支持**：**macOS 与 Linux 客户端尚未支持**。当前桌面采集、音频输入、键鼠注入、透明置顶浮窗均直接调用 Win32 API，且 WebRTC 运行时依赖 Windows 平台的 `SkydiveRTC.dll`；核心 Rust 业务逻辑与 Skydive 协议层已按模块清晰解耦，保留了未来接入跨平台媒体/输入后端的扩展空间。
-
-### 运行环境要求（Requirements）
+## 运行环境要求
 
 1. **操作系统**：Windows 10 / 11（64 位 x64）。
-2. **管理员权限（必需）**：release 版 `opendive.exe` 内嵌 `requireAdministrator` manifest，启动时会弹出 UAC。Windows 的 UIPI（用户界面特权隔离）会静默丢弃低完整性进程发往高完整性窗口的模拟输入，因此当目标游戏/浏览器以管理员权限运行时，OpenDive 必须以管理员权限运行，否则 `computer.commands` 的点击与按键不会生效（日志仍显示 `succeeded`）。debug 构建不强制提权，但程序在检测到未提权时会尝试自动以 `runas` 重启自身。
-3. **账号凭证（二选一或组合使用）**：
-   - 本地已登录 Codex CLI 或 Codex 桌面版，存在 `%USERPROFILE%\.codex\auth.json`（或通过 `CODEX_HOME` 环境变量指定目录）；
-   - 或直接启动 OpenDive 本地 Web 管理面板导入 **CLIProxyAPI（CPA）** `codex-*.json` / Codex `auth.json` 账号凭证。
-4. **WebRTC 运行时**：已安装 OpenAI Codex 桌面版（程序会自动通过 `Get-AppxPackage OpenAI.Codex` 定位 `SkydiveRTC.dll`，也可手动设置 `SKYDIVE_RTC_DIR` 或将相关 DLL 放在可执行文件同目录）。
-5. **FFmpeg**：系统 `PATH` 中包含 `ffmpeg.exe`，或将其放在可执行文件同目录，或通过 `FFMPEG_PATH` 环境变量指定路径。
+2. **管理员权限（强烈推荐）**：release 版内嵌 `requireAdministrator` manifest。向管理员权限运行的游戏或应用发送后台消息/注入 `opendive_hook.dll` 时，OpenDive 必须拥有同等或更高权限，否则会被 Windows UIPI 拦截。
+3. **账号凭证（二选一）**：已登录本地 Codex（`%USERPROFILE%\.codex\auth.json`），或在 Web 面板导入 CPA `codex-*.json` 凭证。
+4. **WebRTC 运行时**：已安装 OpenAI Codex 桌面版（自动定位 `SkydiveRTC.dll`），或设置环境变量 `SKYDIVE_RTC_DIR` / 将 DLL 放在可执行文件同目录。
+5. **FFmpeg**：用于 H.264 推流与录像 MP4 封装，确保 `ffmpeg.exe` 在 `PATH` 中，或放在可执行文件同目录，或设置 `FFMPEG_PATH`。
+6. **PaddleOCR（可选）**：仅在使用 `/api/vision/ocr` 时需要，可通过 `OPENDIVE_PYTHON` 指定安装了 `paddleocr` 的 Python 解释器。
 
 ---
 
-## 编译与测试
+## 编译、测试与运行
 
-已在 Rust `stable-x86_64-pc-windows-gnu`（MinGW-w64）工具链下完成验证（同样支持 MSVC 工具链）：
+已在 Rust `stable-x86_64-pc-windows-gnu`（MinGW-w64）与 MSVC 工具链下验证。**务必使用 `--workspace` 编译**，使 `opendive.exe` 与 `opendive_hook.dll` 同时产出在同一目标目录下：
 
 ```powershell
-# 代码格式与静态检查（零警告）
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+# 全工作空间严格编译检查（同时构建 opendive.exe 与 opendive_hook.dll）
+$env:RUSTFLAGS = "-D warnings"
+cargo build --workspace
 
-# 运行单元测试
-cargo test
+# 运行全工作空间单元测试 + 真实 DLL 注入/状态伪装/安全卸载 E2E 测试
+cargo test --workspace
 
-# 编译优化后的单文件发布版（约 4 MB）
-cargo build --release
+# 编译发布版（产物位于 target\release\opendive.exe 与 target\release\opendive_hook.dll）
+cargo build --workspace --release
 ```
 
-编译产物位于 `target\release\opendive.exe`。
+> **提示**：运行时 `opendive.exe` 会自动在同目录（及 `crates/opendive-hook/target/{debug,release}`）查找 `opendive_hook.dll`；分发或移动 release 产物时，请将 `opendive.exe` 与 `opendive_hook.dll` 放在同一文件夹中。
 
----
-
-## 使用说明
-
-### 1. 浮窗交互模式（默认）
-
-直接双击运行 `target\release\opendive.exe`：
-
-| 操作 | 功能 |
-| --- | --- |
-| 输入任务后按 **Enter** 或点击深色圆形按钮 | 启动实时屏幕 + 语音会话 |
-| 会话运行中继续输入文字并按 **Enter** | 发送实时纠偏指令（`input.text.append`） |
-| 点击麦克风按钮 | 随时切换开麦 / 静音（实时音量脉冲反馈） |
-| 点击播放键右侧的「继续」按钮 | 携带上一会话的任务与最后进展，续接同一个任务（而不是开新对话） |
-| 点击滑块图标或右键浮窗 | 在浏览器打开内置本地 Web 管理面板（默认 `http://127.0.0.1:17891`） |
-| 按 **Esc** | 清空输入框；输入框为空时停止当前会话 |
-| 拖动胶囊空白区域 | 自由移动置顶浮窗位置 |
-| 点击 `Retry` 按钮 | 使用原任务重试连接 |
-| **双击底部状态栏** | 用记事本打开完整运行日志 `opendive.log` |
-| 点击右上角 `×` | 停止会话并退出程序 |
-
-### 2. 独立管理面板与无头命令行模式（Panel-Only & Headless CLI）
+### 快速启动
 
 ```powershell
-# 仅启动本地 Web 管理面板并在浏览器打开（不启动浮窗）
+# 推荐：仅启动本地 Web 面板并在浏览器打开（适合后台多窗口操作）
 .\target\release\opendive.exe --panel-only --panel --panel-port 17891
 
-# 无头自动化执行任务
-.\target\release\opendive.exe --headless --prompt "打开记事本并输入 Hello" --timeout 30
+# 默认：启动置顶浮窗 + 本地 Web 面板（默认监听 127.0.0.1:17891）
+.\target\release\opendive.exe --panel --no-mic
+
+# 无头命令行模式：绑定指定标题窗口执行一次性任务
+.\target\release\opendive.exe --headless --no-mic --window-title "Notepad" --prompt "输入 Hello OpenDive" --timeout 30
 ```
 
-常用参数：
+常用命令行参数：
 
 ```text
 --panel                    启动时自动在浏览器打开内置 Web 管理面板
 --panel-only               仅运行本地 Web 管理面板（不启动浮窗）
---panel-port <PORT>        指定管理面板本机端口（默认: 17891）
+--panel-port <PORT>        指定本机监听端口（默认: 17891）
 --headless                 无浮窗模式运行并在结束时输出 JSON 统计摘要
 --prompt <TEXT>            初始任务指令
---model <MODEL>            覆盖模型名称（默认读取面板配置: sd-fast）
+--model <MODEL>            覆盖模型名称（默认读取面板配置）
 --reasoning <LEVEL>        推理强度 low | medium | high（默认: low）
 --fps <N>                  推流帧率 1..30（默认: 8）
---window-title <TITLE>     绑定指定 Win32 窗口（PrintWindow 模式）
---proof-file <PATH>        监测到 JSON 中 verified=true 时自动收尾
---save-frame <PATH.png>    保存结束时的最后一帧截图
---timeout <SECS>           无头模式或 panel-only 模式最大运行时长（秒）
+--window-title <TITLE>     启动时直接绑定指定 Win32 窗口
 --no-mic                   禁用麦克风采集
---debug                    开启 Debug 全生命周期录制（保存 H.264 推流视频、48 kHz WAV 音频与完整 JSONL 交互）
---debug-dir <DIR>          自定义 Debug 录制保存目录（自动开启 --debug）
+--debug / --debug-dir      开启 Debug 全生命周期录制（H.264 / WAV / events.jsonl）
 --log <PATH>               自定义日志文件路径
--h, --help                 显示命令行帮助信息
-```
-
-### 3. Debug 全生命周期录制模式（Debug Recording Mode）
-
-支持通过命令行参数 `--debug` / `--debug-dir <DIR>`，或在内置 Web 管理面板「会话与网络参数」中勾选 **开启 Debug 全生命周期录制** 启用。录制完全在独立后台线程异步落盘，零阻塞实时推流与键鼠执行，单次会话自动生成独立目录 `session_<YYYYMMDD_HHMMSS>_<id>/`：
-
-| 文件 | 说明 |
-| --- | --- |
-| `manifest.json` | 会话元数据（模型、FPS、视频帧与物理屏几何尺寸、起止时间戳、媒体统计与结束摘要，**绝不包含 Token 凭证**） |
-| `events.jsonl` | 按单调毫秒 `t_ms`、NTP 时间戳与 `video_frame_idx` 对齐的完整事件流（信令摘要、全量原始 `rtc.recv`/`rtc.send` JSON、每条 `cmd.exec` 前后光标与结果、`audio.sync`、定期 RTT 统计） |
-| `video.h264` | 实际推送至 WebRTC 的原始 Annex-B H.264 码流（零重复编码，体积小且与远端所见完全一致） |
-| `video_frames.jsonl` | 逐帧精确时间戳与字节偏移索引（`frame_idx`、`t_ms`、`ntp_ms`、`byte_offset`、`is_idr`、`pli_replay`） |
-| `audio.wav` | 与会话时间轴严格对齐的标准 48 kHz 单声道 16-bit PCM WAV 录音（静音时段自动填零，可直接播放或供音频模型加载） |
-
-```powershell
-# 命令行开启 Debug 录制
-.\target\release\opendive.exe --debug --debug-dir D:\opendive_recordings
-
-# 使用 FFmpeg 将录制结果无损封装为可直接播放的 MP4（含音轨）
-ffmpeg -r 8 -i video.h264 -i audio.wav -c:v copy -c:a aac -shortest session.mp4
-```
-
-### 4. 端到端闭环测试工作台
-
-仓库自带原生 Win32 交互式验证工作台 [scripts/e2e_workbench.py](scripts/e2e_workbench.py)，可自动验证「点击生成随机码 → 识别屏幕动态文本 → 逐字符键入 → 点击提交校验」完整闭环：
-
-```powershell
-# 终端 1：启动验证工作台
-python scripts\e2e_workbench.py
-
-# 终端 2：运行 OpenDive 自动完成校验
-.\target\release\opendive.exe --headless --no-mic `
-  --window-title "Skydive E2E Verification Workbench" `
-  --proof-file scripts\skydive_e2e_proof.json `
-  --timeout 55 `
-  --prompt "Click [1] GENERATE CODE, read the generated SKY-XXXX code, type it into the white input box, click [2] SUBMIT, and stop once VERIFIED PASSED appears."
 ```
 
 ---
 
 ## 常见问题排查
 
-- **提示找不到 `SkydiveRTC.dll`**：请确认已安装 OpenAI Codex 桌面版，或设置环境变量 `SKYDIVE_RTC_DIR` 指向包含 `SkydiveRTC.dll` 的目录。
-- **提示找不到 `ffmpeg.exe`**：安装 FFmpeg（如 `winget install Gyan.FFmpeg`）并确保其在 `PATH` 中，或设置 `FFMPEG_PATH`。
-- **提示认证失败（HTTP 401）或限流（HTTP 429）**：可在本地 Web 管理面板中点击对应账号的**刷新 Token**、开启自动续期，或导入多个 Codex / CPA 账号并启用 `failover` / `round_robin` 自动切换；若账号缺少有效 `refresh_token`，请重新登录 Codex 客户端或重新导出 CPA 凭证。
-- **查看详细网络与指令日志**：直接双击浮窗底部状态栏、在管理面板底部展开「本地脱敏诊断日志」，或查看可执行文件同目录的 `opendive.log`（所有 `Bearer` 令牌已自动脱敏）。
+- **后台画面全黑或无法捕获**：确认目标窗口**未最小化**（Windows 最小化窗口会停止桌面合成；只需将其留在后台被其他窗口遮挡即可，不要点击最小化按钮）；同时确认系统为 Windows 10 1903+ 以支持 WGC。
+- **后台鼠标点击有效但游戏内键盘无反应**：在测试弹窗切换到 **「完整后台 Hook (`native_hook`)」** 模式。许多 64 位 DX 游戏通过 Raw Input (`WM_INPUT` / `GetRawInputData`) 读取键盘，仅 `PostMessageW` (`wgc_msg`) 无法触达，需使用 `native_hook`（并确认状态显示 `Hook 0x1FFF`）。
+- **注入 `opendive_hook.dll` 失败或自动回退 `wgc_msg`**：检查两点——① 目标进程是否为 64 位（32 位进程会自动回退 `wgc_msg`）；② 目标进程是否以管理员权限运行，若是请以管理员权限启动 `opendive.exe`；③ `opendive_hook.dll` 是否与 `opendive.exe` 位于同一目录。
+- **游戏操作时卡住或想立即手动接管**：在测试弹窗点击「确认」/「取消」，或在聊天页点击「停止」都会立刻自动解锁；外部脚本也可随时调用 `POST /api/target/lock {"locked": false}` 与 `POST /api/input/release` 兜底解锁。
+- **代理环境下访问本地接口报 502 / 连接失败**：访问 `127.0.0.1:17891` 时务必绕过本地代理（如 `curl --noproxy '*'` 或设置 `NO_PROXY=127.0.0.1,localhost`）。
+- **找不到 `SkydiveRTC.dll` 或 `ffmpeg.exe`**：确认已安装 OpenAI Codex 桌面版（或设置 `SKYDIVE_RTC_DIR`），并确保 `ffmpeg.exe` 在 `PATH` 或 `FFMPEG_PATH` 中。
 
 ---
 
@@ -281,5 +293,5 @@ python scripts\e2e_workbench.py
 
 ## 免责声明与许可
 
-- 本项目为社区独立开发的第三方实验性客户端，与 OpenAI 无任何官方关联；请仅在本人合法授权的账号与设备上使用，并遵守 OpenAI 服务条款。
+- 本项目为社区独立开发的第三方实验性客户端，与 OpenAI 无任何官方关联；请仅在本人合法授权的账号与设备上使用，并遵守 OpenAI 及目标软件的服务条款。
 - 本项目基于 [MIT License](LICENSE) 开源。

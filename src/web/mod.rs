@@ -210,6 +210,38 @@ mod origin_tests {
     }
 }
 
+async fn write_response_with_headers(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    extra_headers: &[(&str, String)],
+    body: &[u8],
+) {
+    let mut header = format!(
+        "HTTP/1.1 {} {}\r\n\
+         Content-Type: {}\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         X-Frame-Options: DENY\r\n",
+        status,
+        reason,
+        content_type,
+        body.len()
+    );
+    for (k, v) in extra_headers {
+        header.push_str(k);
+        header.push_str(": ");
+        header.push_str(v);
+        header.push_str("\r\n");
+    }
+    header.push_str("Connection: close\r\n\r\n");
+    let _ = stream.write_all(header.as_bytes()).await;
+    let _ = stream.write_all(body).await;
+    let _ = stream.flush().await;
+}
+
 async fn write_response(
     stream: &mut TcpStream,
     status: u16,
@@ -217,22 +249,7 @@ async fn write_response(
     content_type: &str,
     body: &[u8],
 ) {
-    let header = format!(
-        "HTTP/1.1 {} {}\r\n\
-         Content-Type: {}\r\n\
-         Content-Length: {}\r\n\
-         Cache-Control: no-store\r\n\
-         X-Content-Type-Options: nosniff\r\n\
-         X-Frame-Options: DENY\r\n\
-         Connection: close\r\n\r\n",
-        status,
-        reason,
-        content_type,
-        body.len()
-    );
-    let _ = stream.write_all(header.as_bytes()).await;
-    let _ = stream.write_all(body).await;
-    let _ = stream.flush().await;
+    write_response_with_headers(stream, status, reason, content_type, &[], body).await;
 }
 
 async fn write_json(stream: &mut TcpStream, status: u16, value: &Value) {
@@ -282,9 +299,21 @@ struct TogglePayload {
 struct AgentMessagePayload {
     text: String,
     #[serde(default)]
+    conversation_id: Option<String>,
+    #[serde(default)]
     skills: Vec<String>,
     #[serde(default)]
     record: bool,
+    #[serde(default)]
+    auto_continue: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+struct AgentStopPayload {
+    #[serde(default)]
+    conversation_id: Option<String>,
+    #[serde(default)]
+    all: bool,
 }
 
 #[derive(Deserialize)]
@@ -348,14 +377,22 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedAppState>) ->
         }
         ("POST", "/api/agent/message") => match serde_json::from_slice::<AgentMessagePayload>(&req.body) {
             Ok(p) if !p.text.trim().is_empty() && p.text.chars().count() <= 4000 => {
-                let (attached_skills, prompt_chars) =
-                    state.enqueue_web_command_with_skills(p.text.trim().to_string(), &p.skills, p.record);
+                let (conversation_id, attached_skills, prompt_chars) = state
+                    .enqueue_web_command_with_skills(
+                        p.conversation_id,
+                        p.text.trim().to_string(),
+                        &p.skills,
+                        p.record,
+                        p.auto_continue,
+                    );
                 write_json(
                     &mut stream,
                     202,
                     &json!({
                         "queued": true,
+                        "conversation_id": conversation_id,
                         "record": p.record,
+                        "auto_continue": p.auto_continue,
                         "attached_skills": attached_skills,
                         "prompt_chars": prompt_chars,
                     }),
@@ -367,20 +404,29 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedAppState>) ->
         },
         ("GET", "/api/vision/frame") => {
             let q = parse_query(&req.query);
-            let want_json = q
+            let fmt = q
                 .get("format")
-                .map(|f| f.eq_ignore_ascii_case("json") || f.eq_ignore_ascii_case("base64"))
-                .unwrap_or(false);
+                .map(|f| f.to_ascii_lowercase())
+                .unwrap_or_else(|| "png".to_string());
             let params = query_to_vision_params(&q);
-            if want_json {
+            if fmt == "json" || fmt == "base64" {
                 match exec_vision_frame(&state, &params).await {
                     Ok(v) => write_json(&mut stream, 200, &v).await,
                     Err((code, msg)) => write_json(&mut stream, code, &json!({ "error": msg })).await,
                 }
             } else {
-                match exec_vision_frame_png_bytes(&state, &params).await {
-                    Ok(png) => {
-                        write_response(&mut stream, 200, "OK", "image/png", &png).await;
+                let want_bmp = fmt == "bmp";
+                match exec_vision_frame_binary(&state, &params, want_bmp).await {
+                    Ok((bytes, content_type, meta_headers)) => {
+                        write_response_with_headers(
+                            &mut stream,
+                            200,
+                            "OK",
+                            content_type,
+                            &meta_headers,
+                            &bytes,
+                        )
+                        .await;
                     }
                     Err((code, msg)) => write_json(&mut stream, code, &json!({ "error": msg })).await,
                 }
@@ -449,21 +495,38 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedAppState>) ->
                 Err(e) => write_json(&mut stream, 400, &json!({ "error": format!("Invalid JSON: {}", e) })).await,
             }
         }
-        ("POST", "/api/input/release") => match exec_input_release(&state).await {
-            Ok(v) => write_json(&mut stream, 200, &v).await,
-            Err((code, msg)) => write_json(&mut stream, code, &json!({ "error": msg })).await,
-        },
-        ("GET", "/api/input/state") => match exec_input_state(&state).await {
-            Ok(v) => write_json(&mut stream, 200, &v).await,
-            Err((code, msg)) => write_json(&mut stream, code, &json!({ "error": msg })).await,
-        },
+        ("POST", "/api/input/release") => {
+            let params: Value = if req.body.is_empty() {
+                json!({})
+            } else {
+                serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}))
+            };
+            match exec_input_release(&state, &params).await {
+                Ok(v) => write_json(&mut stream, 200, &v).await,
+                Err((code, msg)) => write_json(&mut stream, code, &json!({ "error": msg })).await,
+            }
+        }
+        ("GET", "/api/input/state") => {
+            let q = parse_query(&req.query);
+            let params = query_to_vision_params(&q);
+            match exec_input_state(&state, &params).await {
+                Ok(v) => write_json(&mut stream, 200, &v).await,
+                Err((code, msg)) => write_json(&mut stream, code, &json!({ "error": msg })).await,
+            }
+        }
         ("GET", "/api/windows") => match exec_windows_list().await {
             Ok(v) => write_json(&mut stream, 200, &v).await,
             Err((code, msg)) => write_json(&mut stream, code, &json!({ "error": msg })).await,
         },
         ("GET", "/api/target/status") => {
-            let v = exec_target_status(&state);
+            let q = parse_query(&req.query);
+            let cid = q.get("conversation_id").map(String::as_str);
+            let v = exec_target_status(&state, cid);
             write_json(&mut stream, 200, &v).await;
+        }
+        ("GET", "/api/target/all") => {
+            let v = state.target.all_statuses_json();
+            write_json(&mut stream, 200, &json!({ "targets": v })).await;
         }
         ("POST", "/api/target/bind") => match serde_json::from_slice::<Value>(&req.body) {
             Ok(params) => match exec_target_bind(&state, &params).await {
@@ -475,7 +538,21 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedAppState>) ->
             }
         },
         ("POST", "/api/target/unbind") => {
-            let v = exec_target_unbind(&state);
+            let params: Value = if req.body.is_empty() {
+                json!({})
+            } else {
+                serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}))
+            };
+            let v = exec_target_unbind(&state, &params);
+            write_json(&mut stream, 200, &v).await;
+        }
+        ("POST", "/api/target/lock") => {
+            let params: Value = if req.body.is_empty() {
+                json!({})
+            } else {
+                serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}))
+            };
+            let v = exec_target_lock(&state, &params);
             write_json(&mut stream, 200, &v).await;
         }
         ("GET", "/api/recordings") => {
@@ -521,7 +598,18 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedAppState>) ->
             write_json(&mut stream, 200, &json!({ "conversation_id": id })).await;
         }
         ("POST", "/api/agent/stop") => {
-            state.request_web_stop();
+            let payload = serde_json::from_slice::<AgentStopPayload>(&req.body).unwrap_or_default();
+            if payload.all {
+                state.request_web_stop_for(None);
+            } else if let Some(cid) = payload
+                .conversation_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                state.request_web_stop_for(Some(cid));
+            } else {
+                state.request_web_stop();
+            }
             write_json(&mut stream, 202, &json!({ "queued": true })).await;
         }
         ("GET", "/api/agent/models") => {
@@ -552,24 +640,51 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedAppState>) ->
             _ => write_json(&mut stream, 404, &json!({ "error": "Session not found" })).await,
         },
         ("GET", "/api/agent/history") => {
-            let live = state.live.lock().unwrap().clone();
-            let current = state.logical_session_id.lock().map(|id| id.clone()).unwrap_or_default();
+            let current = state.current_conversation_id();
+            let live = state.live_status_for(&current);
+            let live_sessions = state.all_live_statuses();
+            let target_status = state.target.status_json_for(&current);
+            let session_targets = state.target.all_statuses_json();
             let messages = state.agent_history();
-            let sessions: Vec<String> = messages.iter().map(|item| item.conversation_id.clone())
-                .chain(std::iter::once(current.clone())).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
-            write_json(&mut stream, 200, &json!({ "messages": messages, "live": live, "conversation_id": current, "sessions": sessions })).await;
+            let sessions: Vec<String> = messages
+                .iter()
+                .map(|item| item.conversation_id.clone())
+                .chain(std::iter::once(current.clone()))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            write_json(
+                &mut stream,
+                200,
+                &json!({
+                    "messages": messages,
+                    "live": live,
+                    "live_sessions": live_sessions,
+                    "target": target_status,
+                    "session_targets": session_targets,
+                    "conversation_id": current,
+                    "sessions": sessions,
+                }),
+            )
+            .await;
         }
         ("GET", "/api/overview") => {
             let payload = {
                 let store = state.store.lock().unwrap();
-                let live = state.live.lock().unwrap().clone();
+                let current = state.current_conversation_id();
+                let live = state.live_status_for(&current);
+                let live_sessions = state.all_live_statuses();
                 let panel_url = state.panel_url();
-                let target_status = state.target.status_json();
+                let target_status = state.target.status_json_for(&current);
+                let session_targets = state.target.all_statuses_json();
                 json!({
                     "panel_url": panel_url,
                     "data_dir": store.data_dir().to_string_lossy(),
+                    "conversation_id": current,
                     "live": live,
+                    "live_sessions": live_sessions,
                     "target": target_status,
+                    "session_targets": session_targets,
                     "settings": store.settings(),
                     "accounts": store.list_public(),
                 })
@@ -851,6 +966,9 @@ fn query_to_vision_params(q: &HashMap<String, String>) -> Value {
     if let Some(v) = q.get("save_path") {
         obj.insert("save_path".to_string(), json!(v));
     }
+    if let Some(v) = q.get("conversation_id") {
+        obj.insert("conversation_id".to_string(), json!(v));
+    }
     if let Some(roi_s) = q.get("roi") {
         let nums: Vec<i32> = roi_s
             .split(',')
@@ -888,12 +1006,68 @@ fn parse_roi_param(params: &Value) -> Option<Roi> {
     None
 }
 
-async fn exec_vision_frame_png_bytes(
+fn resolve_conv_id(state: &Arc<SharedAppState>, params: &Value) -> String {
+    params
+        .get("conversation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| state.current_conversation_id())
+}
+
+/// Zero-overhead top-down 24-bit BGR BMP encoder (< 0.2ms for 960x540 live preview).
+fn encode_bgr24_bmp_bytes(bgr: &[u8], width: usize, height: usize, stride: usize) -> Vec<u8> {
+    let row_bytes = width * 3;
+    let bmp_stride = (row_bytes + 3) & !3;
+    let pixel_bytes = bmp_stride * height;
+    let file_size = 54 + pixel_bytes;
+    let mut out = Vec::with_capacity(file_size);
+
+    // BITMAPFILEHEADER (14 bytes)
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&(file_size as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+
+    // BITMAPINFOHEADER (40 bytes) — negative height indicates top-down DIB (no vertical flip)
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(width as i32).to_le_bytes());
+    out.extend_from_slice(&(-(height as i32)).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // planes
+    out.extend_from_slice(&24u16.to_le_bytes()); // bpp
+    out.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    out.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    let pad = bmp_stride - row_bytes;
+    let zeros = [0u8; 3];
+    for y in 0..height {
+        let start = y * stride;
+        let end = start + row_bytes;
+        if end <= bgr.len() {
+            out.extend_from_slice(&bgr[start..end]);
+        } else {
+            out.resize(out.len() + row_bytes, 0);
+        }
+        if pad > 0 {
+            out.extend_from_slice(&zeros[..pad]);
+        }
+    }
+    out
+}
+
+async fn exec_vision_frame_binary(
     state: &Arc<SharedAppState>,
     params: &Value,
-) -> Result<Vec<u8>, (u16, String)> {
-    let latest = state.latest_frame.clone();
-    let bound_hwnd = state.target.current().map(|b| b.hwnd);
+    want_bmp: bool,
+) -> Result<(Vec<u8>, &'static str, Vec<(&'static str, String)>), (u16, String)> {
+    let cid = resolve_conv_id(state, params);
+    let latest = state.latest_frame_slot_for(&cid);
+    let bound_hwnd = state.target.current_for(&cid).map(|b| b.hwnd);
     let fresh = params.get("fresh").and_then(Value::as_bool).unwrap_or(false);
     let coord_space = params
         .get("coord_space")
@@ -913,17 +1087,32 @@ async fn exec_vision_frame_png_bytes(
     tokio::task::spawn_blocking(move || {
         let frame = vision::acquire_frame(&latest, bound_hwnd, fresh, &coord_space, req_w, req_h)
             .map_err(|e| (500u16, e))?;
-        let png = if let Some(r) = roi {
+        let (out_w, out_h, bytes) = if let Some(r) = roi {
             let (cropped, rect, stride) =
                 vision::crop_bgr24(&frame, Some(r)).map_err(|e| (400u16, e))?;
-            encode_bgr24_png_bytes(&cropped, rect.w as usize, rect.h as usize, stride)
+            let encoded = if want_bmp {
+                encode_bgr24_bmp_bytes(&cropped, rect.w as usize, rect.h as usize, stride)
+            } else {
+                encode_bgr24_png_bytes(&cropped, rect.w as usize, rect.h as usize, stride)
+            };
+            (rect.w, rect.h, encoded)
         } else {
-            encode_bgr24_png_bytes(
-                &frame.bgr,
-                frame.width as usize,
-                frame.height as usize,
-                frame.stride,
-            )
+            let encoded = if want_bmp {
+                encode_bgr24_bmp_bytes(
+                    &frame.bgr,
+                    frame.width as usize,
+                    frame.height as usize,
+                    frame.stride,
+                )
+            } else {
+                encode_bgr24_png_bytes(
+                    &frame.bgr,
+                    frame.width as usize,
+                    frame.height as usize,
+                    frame.stride,
+                )
+            };
+            (frame.width, frame.height, encoded)
         };
         if let Some(path) = save_path {
             if let Some(parent) = std::path::Path::new(&path).parent() {
@@ -931,10 +1120,18 @@ async fn exec_vision_frame_png_bytes(
                     let _ = std::fs::create_dir_all(parent);
                 }
             }
-            std::fs::write(&path, &png)
-                .map_err(|e| (500u16, format!("Failed saving PNG to {}: {}", path, e)))?;
+            std::fs::write(&path, &bytes)
+                .map_err(|e| (500u16, format!("Failed saving frame to {}: {}", path, e)))?;
         }
-        Ok(png)
+        let headers = vec![
+            ("X-Frame-Width", out_w.to_string()),
+            ("X-Frame-Height", out_h.to_string()),
+            ("X-Screen-Width", frame.screen_w.to_string()),
+            ("X-Screen-Height", frame.screen_h.to_string()),
+            ("X-Frame-Source", frame.source.to_string()),
+        ];
+        let content_type = if want_bmp { "image/bmp" } else { "image/png" };
+        Ok((bytes, content_type, headers))
     })
     .await
     .map_err(|e| (500u16, format!("Frame task failed: {}", e)))?
@@ -944,9 +1141,10 @@ pub(super) async fn exec_vision_frame(
     state: &Arc<SharedAppState>,
     params: &Value,
 ) -> Result<Value, (u16, String)> {
-    let latest = state.latest_frame.clone();
-    let bound_hwnd = state.target.current().map(|b| b.hwnd);
-    let recording = state.live.lock().map(|g| g.recording).unwrap_or(false);
+    let cid = resolve_conv_id(state, params);
+    let latest = state.latest_frame_slot_for(&cid);
+    let bound_hwnd = state.target.current_for(&cid).map(|b| b.hwnd);
+    let recording = state.live_status_for(&cid).recording;
     let fresh = params.get("fresh").and_then(Value::as_bool).unwrap_or(false);
     let coord_space = params
         .get("coord_space")
@@ -1062,8 +1260,9 @@ pub(super) async fn exec_vision_pixel(
         return Err((400, "Provide {x, y} or {points: [{x, y}, ...]}".to_string()));
     }
 
-    let latest = state.latest_frame.clone();
-    let bound_hwnd = state.target.current().map(|b| b.hwnd);
+    let cid = resolve_conv_id(state, params);
+    let latest = state.latest_frame_slot_for(&cid);
+    let bound_hwnd = state.target.current_for(&cid).map(|b| b.hwnd);
     let fresh = params.get("fresh").and_then(Value::as_bool).unwrap_or(false);
     let coord_space = params
         .get("coord_space")
@@ -1133,8 +1332,9 @@ pub(super) async fn exec_vision_find_color(
         .and_then(Value::as_str)
         .unwrap_or("frame")
         .to_string();
-    let latest = state.latest_frame.clone();
-    let bound_hwnd = state.target.current().map(|b| b.hwnd);
+    let cid = resolve_conv_id(state, params);
+    let latest = state.latest_frame_slot_for(&cid);
+    let bound_hwnd = state.target.current_for(&cid).map(|b| b.hwnd);
 
     tokio::task::spawn_blocking(move || {
         let frame = vision::acquire_frame(&latest, bound_hwnd, fresh, &coord_space, None, None)
@@ -1156,8 +1356,9 @@ pub(super) async fn exec_vision_ocr(
     state: &Arc<SharedAppState>,
     params: &Value,
 ) -> Result<Value, (u16, String)> {
-    let latest = state.latest_frame.clone();
-    let bound_hwnd = state.target.current().map(|b| b.hwnd);
+    let cid = resolve_conv_id(state, params);
+    let latest = state.latest_frame_slot_for(&cid);
+    let bound_hwnd = state.target.current_for(&cid).map(|b| b.hwnd);
     let ocr_pool = state.ocr_pool.clone();
     let fresh = params.get("fresh").and_then(Value::as_bool).unwrap_or(false);
     let coord_space = params
@@ -1260,26 +1461,35 @@ pub(super) async fn exec_input_commands(
         .get("release_on_end")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let cid = resolve_conv_id(state, params);
     let ctrl = state.direct_input.clone();
 
     tokio::task::spawn_blocking(move || {
-        ctrl.exec_commands(&commands, &coord_space, release_on_end)
+        ctrl.exec_commands(&cid, &commands, &coord_space, release_on_end)
             .map_err(|e| (500u16, e))
     })
     .await
     .map_err(|e| (500u16, format!("Input exec task failed: {}", e)))?
 }
 
-pub(super) async fn exec_input_release(state: &Arc<SharedAppState>) -> Result<Value, (u16, String)> {
+pub(super) async fn exec_input_release(
+    state: &Arc<SharedAppState>,
+    params: &Value,
+) -> Result<Value, (u16, String)> {
+    let cid = resolve_conv_id(state, params);
     let ctrl = state.direct_input.clone();
-    tokio::task::spawn_blocking(move || ctrl.release_all().map_err(|e| (500u16, e)))
+    tokio::task::spawn_blocking(move || ctrl.release_all(&cid).map_err(|e| (500u16, e)))
         .await
         .map_err(|e| (500u16, format!("Input release task failed: {}", e)))?
 }
 
-pub(super) async fn exec_input_state(state: &Arc<SharedAppState>) -> Result<Value, (u16, String)> {
+pub(super) async fn exec_input_state(
+    state: &Arc<SharedAppState>,
+    params: &Value,
+) -> Result<Value, (u16, String)> {
+    let cid = resolve_conv_id(state, params);
     let ctrl = state.direct_input.clone();
-    tokio::task::spawn_blocking(move || ctrl.state().map_err(|e| (500u16, e)))
+    tokio::task::spawn_blocking(move || ctrl.state(&cid).map_err(|e| (500u16, e)))
         .await
         .map_err(|e| (500u16, format!("Input state task failed: {}", e)))?
 }
@@ -1291,8 +1501,16 @@ pub(super) async fn exec_windows_list() -> Result<Value, (u16, String)> {
     Ok(json!({ "windows": windows }))
 }
 
-pub(super) fn exec_target_status(state: &Arc<SharedAppState>) -> Value {
-    state.target.status_json()
+pub(super) fn exec_target_status(
+    state: &Arc<SharedAppState>,
+    conversation_id: Option<&str>,
+) -> Value {
+    let cid = conversation_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| state.current_conversation_id());
+    state.target.status_json_for(&cid)
 }
 
 fn parse_hwnd_value(v: &Value) -> Option<usize> {
@@ -1316,23 +1534,28 @@ pub(super) async fn exec_target_bind(
     state: &Arc<SharedAppState>,
     params: &Value,
 ) -> Result<Value, (u16, String)> {
+    let cid = resolve_conv_id(state, params);
     let mode = match params.get("mode").and_then(Value::as_str) {
         Some(raw) => TargetBindMode::from_str_opt(raw).ok_or_else(|| {
             (
                 400u16,
-                format!("Invalid mode '{}'; expected 'desktop', 'wgc_msg', or 'native_hook'", raw),
+                format!(
+                    "Invalid mode '{}'; expected 'auto', 'desktop', 'wgc_msg', or 'native_hook'",
+                    raw
+                ),
             )
         })?,
-        None => TargetBindMode::WgcMsg,
+        None => TargetBindMode::Auto,
     };
 
     if mode == TargetBindMode::Desktop {
-        return Ok(exec_target_unbind(state));
+        return Ok(exec_target_unbind(state, params));
     }
 
     let hwnd_opt = params.get("hwnd").and_then(parse_hwnd_value);
     let title_opt = params
         .get("title")
+        .or_else(|| params.get("query"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1345,31 +1568,48 @@ pub(super) async fn exec_target_bind(
         ));
     }
 
-    let target_mgr = state.target.clone();
-    let latest_frame = state.latest_frame.clone();
+    let lock_input = params
+        .get("lock_input")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let state_bg = state.clone();
     tokio::task::spawn_blocking(move || {
         if let Some(hwnd) = hwnd_opt {
-            target_mgr.bind(hwnd, mode).map_err(|e| (400u16, e))?;
+            state_bg
+                .target
+                .bind_for_with_lock(&cid, hwnd, mode, lock_input)
+                .map_err(|e| (400u16, e))?;
         } else if let Some(title) = title_opt {
-            target_mgr
-                .bind_by_title(&title, mode)
+            state_bg
+                .target
+                .bind_by_title_for(&cid, &title, mode)
                 .map_err(|e| (404u16, e))?;
+            if lock_input {
+                state_bg.target.set_preview_lock_for(&cid, true);
+            }
         }
-        if let Ok(mut g) = latest_frame.lock() {
-            *g = None;
-        }
-        Ok(target_mgr.status_json())
+        state_bg.clear_latest_frame_for(&cid);
+        Ok(state_bg.target.status_json_for(&cid))
     })
     .await
     .map_err(|e| (500u16, format!("Target bind task failed: {}", e)))?
 }
 
-pub(super) fn exec_target_unbind(state: &Arc<SharedAppState>) -> Value {
-    state.target.unbind();
-    if let Ok(mut g) = state.latest_frame.lock() {
-        *g = None;
-    }
-    state.target.status_json()
+pub(super) fn exec_target_lock(state: &Arc<SharedAppState>, params: &Value) -> Value {
+    let cid = resolve_conv_id(state, params);
+    let locked = params
+        .get("locked")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    state.target.set_preview_lock_for(&cid, locked)
+}
+
+pub(super) fn exec_target_unbind(state: &Arc<SharedAppState>, params: &Value) -> Value {
+    let cid = resolve_conv_id(state, params);
+    state.target.unbind_for(&cid);
+    state.clear_latest_frame_for(&cid);
+    state.target.status_json_for(&cid)
 }
 
 fn reveal_in_explorer(path: &std::path::Path, select_file: bool) -> Result<(), String> {
@@ -1396,11 +1636,7 @@ fn is_safe_recording_name(name: &str) -> bool {
 
 pub(super) fn list_local_recordings(state: &Arc<SharedAppState>) -> Value {
     let base_dir = state.recordings_base_dir(None);
-    let active_dir = state
-        .live
-        .lock()
-        .ok()
-        .and_then(|g| g.recording_dir.clone());
+    let active_dir = state.active_recording_dir();
     let mut entries: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(&base_dir)
         .ok()
         .into_iter()

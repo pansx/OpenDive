@@ -568,6 +568,63 @@
       color: var(--muted);
       flex-shrink: 0;
     }
+    .session-bind-btn {
+      width: 24px;
+      height: 24px;
+      border-radius: 7px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      display: inline-grid;
+      place-items: center;
+      cursor: pointer;
+      flex-shrink: 0;
+      padding: 0;
+      transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+    }
+    .session-bind-btn svg {
+      width: 13.5px;
+      height: 13.5px;
+    }
+    .session-bind-btn:hover {
+      background: var(--bg-elevated);
+      border-color: var(--border-strong);
+      color: var(--text);
+    }
+    .session-bind-btn.bound {
+      background: var(--ok-soft);
+      border-color: rgba(5, 150, 105, 0.38);
+      color: var(--ok);
+    }
+    .session-bind-btn.bound:hover {
+      border-color: var(--ok);
+    }
+    .session-live-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--ok);
+      box-shadow: 0 0 0 3px var(--ok-soft);
+      flex-shrink: 0;
+      animation: pulse-dot 1.4s infinite;
+    }
+    .session-live-dot.conn {
+      background: var(--warn);
+      box-shadow: 0 0 0 3px var(--warn-soft);
+    }
+    .session-item-bind-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--ok);
+      font-family: ui-monospace, Consolas, monospace;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 100%;
+    }
     .session-item-preview {
       font-size: 11.5px;
       color: var(--muted);
@@ -712,7 +769,70 @@
       margin: 0;
       color: var(--muted);
       font-size: 14px;
-      max-width: 460px;
+      max-width: 480px;
+    }
+    .welcome-bind-card {
+      width: 100%;
+      margin-top: 4px;
+      padding: 14px 16px;
+      border-radius: 14px;
+      border: 1px dashed var(--border-strong);
+      background: var(--bg-elevated);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      text-align: left;
+      box-shadow: var(--shadow-xs);
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+    .welcome-bind-card.bound {
+      border-style: solid;
+      border-color: rgba(5, 150, 105, 0.42);
+      background: var(--ok-soft);
+    }
+    .welcome-bind-info {
+      min-width: 0;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .welcome-bind-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .welcome-bind-sub {
+      font-size: 12px;
+      color: var(--muted);
+      word-break: break-all;
+    }
+    .welcome-bind-card.bound .welcome-bind-sub {
+      color: var(--text-2);
+    }
+    .welcome-bind-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .target-exe-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 7px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 700;
+      font-family: ui-monospace, Consolas, monospace;
+      background: var(--brand-soft);
+      color: var(--brand);
+      border: 1px solid var(--brand-border);
     }
     .welcome-prompts {
       display: grid;
@@ -1332,6 +1452,18 @@
       background: var(--err);
       box-shadow: 0 0 0 3px var(--err-soft);
     }
+    .auto-continue-toggle input {
+      accent-color: var(--brand);
+    }
+    .auto-continue-toggle.checked {
+      background: var(--brand-soft);
+      border-color: var(--brand-border);
+      color: var(--brand);
+    }
+    .auto-continue-toggle.checked .rec-dot {
+      background: var(--brand);
+      box-shadow: 0 0 0 3px var(--brand-soft);
+    }
 
     .rec-live-pill {
       display: inline-flex;
@@ -1451,10 +1583,199 @@
       border-color: var(--ok);
     }
     .target-controls-row {
-      display: grid;
-      grid-template-columns: 1fr 230px;
+      display: flex;
       gap: 8px;
       margin-bottom: 10px;
+    }
+    .target-controls-row input {
+      flex: 1;
+    }
+    dialog#target-dialog.mode-step {
+      width: auto;
+      max-width: 94vw;
+      max-height: 94vh;
+      padding: 16px 20px;
+      overflow: hidden;
+    }
+    .target-step[hidden] { display: none !important; }
+    .mode-step-shell {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .mode-step-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .mode-step-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .mode-step-meta {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .mode-step-meta h3 {
+      margin: 0;
+      font-size: 15px;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      flex-wrap: wrap;
+    }
+    .mode-tabs {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .mode-tab {
+      text-align: left;
+      padding: 9px 12px;
+      border-radius: 11px;
+      border: 1.5px solid var(--border);
+      background: var(--bg-subtle);
+      color: var(--text);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      transition: border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
+    }
+    .mode-tab:hover {
+      border-color: var(--border-strong);
+      background: var(--bg-hover);
+    }
+    .mode-tab.active {
+      border-color: var(--brand);
+      background: var(--brand-soft);
+      box-shadow: 0 0 0 2px var(--brand-soft);
+    }
+    .mode-tab-title {
+      font-size: 13px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .mode-tab.active .mode-tab-title {
+      color: var(--brand);
+    }
+    .mode-tab-desc {
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    .preview-stage-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 12px;
+      background: #060912;
+      border: 1px solid var(--border-strong);
+      overflow: hidden;
+      min-height: 220px;
+      user-select: none;
+    }
+    .preview-canvas-box {
+      position: relative;
+      display: inline-flex;
+      line-height: 0;
+    }
+    #mode-preview-canvas {
+      display: block;
+      background: #060912;
+      cursor: crosshair;
+      outline: none;
+    }
+    #mode-preview-canvas:focus {
+      box-shadow: inset 0 0 0 2px var(--brand);
+    }
+    .preview-overlay-msg {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 20px;
+      text-align: center;
+      background: rgba(6, 9, 18, 0.78);
+      color: #e2e8f0;
+      font-size: 13px;
+      pointer-events: none;
+    }
+    .preview-overlay-msg[hidden] { display: none; }
+    .preview-overlay-msg.err { color: #fca5a5; }
+    .preview-click-ripple {
+      position: absolute;
+      width: 24px;
+      height: 24px;
+      margin-left: -12px;
+      margin-top: -12px;
+      border-radius: 50%;
+      border: 2px solid #38bdf8;
+      background: rgba(56, 189, 248, 0.25);
+      pointer-events: none;
+      animation: preview-ripple 0.45s ease-out forwards;
+    }
+    @keyframes preview-ripple {
+      0% { transform: scale(0.45); opacity: 1; }
+      100% { transform: scale(1.7); opacity: 0; }
+    }
+    .preview-kbd-badge {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      background: rgba(15, 23, 42, 0.76);
+      color: #94a3b8;
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      pointer-events: none;
+      backdrop-filter: blur(4px);
+    }
+    .preview-kbd-badge.focused {
+      background: rgba(5, 150, 105, 0.86);
+      color: #ecfdf5;
+      border-color: rgba(167, 243, 208, 0.55);
+    }
+    .mode-step-footer {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding-top: 2px;
+    }
+    .mode-step-telemetry {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      font-size: 11.5px;
+      color: var(--muted);
+      font-family: ui-monospace, Consolas, monospace;
+      min-width: 0;
+    }
+    .mode-step-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-left: auto;
+    }
+    @media (max-width: 760px) {
+      .mode-tabs { grid-template-columns: 1fr; }
     }
     .target-mode-note {
       margin-bottom: 10px;
@@ -2103,9 +2424,9 @@
                   <span class="rec-blink"></span>
                   <span>REC 录像中</span>
                 </button>
-                <button type="button" class="btn sm target-btn" id="btn-open-target" title="绑定后台窗口或切换全屏桌面模式">
+                <button type="button" class="btn sm target-btn" id="btn-open-target" title="当前模式：前台全屏桌面（点击选择绑定窗口切换后台模式）">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="18" x2="12" y2="21"/></svg>
-                  <span id="target-btn-label" class="target-btn-label">全屏桌面</span>
+                  <span id="target-btn-label" class="target-btn-label">前台模式</span>
                 </button>
                 <button type="button" class="btn sm" id="btn-open-recordings" title="查看和回放本地保存的 Skydive 直播录像">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
@@ -2164,6 +2485,11 @@
                       <input type="checkbox" id="agent-record-mode">
                       <span class="rec-dot"></span>
                       <span>录像模式</span>
+                    </label>
+                    <label class="record-toggle auto-continue-toggle" id="auto-continue-toggle-label" title="勾选后：模型汇报阶段性进展或闲置超时后自动发送「继续」；短任务建议保持关闭以节省 Token">
+                      <input type="checkbox" id="agent-auto-continue">
+                      <span class="rec-dot"></span>
+                      <span>自动继续</span>
                     </label>
                   </div>
                   <div class="composer-tools-right">
@@ -2460,31 +2786,83 @@
     </form>
   </dialog>
 
-  <!-- ===== Dialog: Bind Target Window ===== -->
+  <!-- ===== Dialog: Bind Target Window & Live Mode Test ===== -->
   <dialog id="target-dialog" class="wide-dialog" aria-labelledby="target-dialog-title">
-    <div class="card-head" style="margin-bottom:8px">
-      <div>
-        <h3 id="target-dialog-title">绑定操作窗口</h3>
-        <div class="mono" id="target-current-summary" style="margin-top:2px">当前模式：全屏桌面</div>
+    <!-- Step 1: Pick Window (HWND list) -->
+    <div id="target-step-pick" class="target-step">
+      <div class="card-head" style="margin-bottom:8px">
+        <div>
+          <h3 id="target-dialog-title">选择绑定窗口（后台模式）</h3>
+          <div class="mono" id="target-current-summary" style="margin-top:2px">当前模式：前台模式（全屏桌面）</div>
+        </div>
+        <div class="toolbar-row">
+          <button type="button" class="btn sm" id="btn-refresh-windows">刷新 HWND</button>
+          <button type="button" class="btn sm danger" id="btn-unbind-target" disabled>不绑定（前台模式）</button>
+        </div>
       </div>
-      <div class="toolbar-row">
-        <button type="button" class="btn sm" id="btn-refresh-windows">刷新窗口</button>
-        <button type="button" class="btn sm danger" id="btn-unbind-target" disabled>切回全屏桌面</button>
+      <p class="dialog-desc" style="margin-bottom:10px">点击任意窗口的「选择（后台）」进入<strong>模式选择与实时交互测试</strong>；不选或点击「不绑定」则使用<strong>前台模式</strong>（全屏桌面）。支持多会话同时绑定不同窗口并行运行。</p>
+      <div class="target-controls-row">
+        <input type="search" id="target-window-search" placeholder="搜索进程文件名（如 sora_2nd.exe）、窗口标题、类名、PID 或 HWND…" aria-label="筛选窗口">
+      </div>
+      <div id="target-mode-note" class="target-mode-note" hidden></div>
+      <div id="target-window-list" class="rec-list">正在枚举当前所有 HWND…</div>
+      <form method="dialog" class="dialog-actions">
+        <button type="submit" value="close" class="btn primary sm">关闭</button>
+      </form>
+    </div>
+
+    <!-- Step 2: Mode Tabs + 80% Scaled Live Preview + Mouse/Keyboard Passthrough Test -->
+    <div id="target-step-mode" class="target-step mode-step-shell" hidden>
+      <div class="mode-step-header">
+        <div class="mode-step-left">
+          <button type="button" class="btn sm" id="btn-mode-back">← 返回窗口列表</button>
+          <div class="mode-step-meta">
+            <h3 id="mode-target-heading">模式选择与实时测试</h3>
+            <div class="mono" id="mode-target-sub">—</div>
+          </div>
+        </div>
+        <div class="toolbar-row">
+          <span class="badge" id="mode-source-badge">等待画面…</span>
+          <span class="badge" id="mode-fps-badge">0 FPS</span>
+          <span class="badge" id="mode-hook-badge" hidden>Hook</span>
+        </div>
+      </div>
+
+      <div class="mode-tabs" role="tablist" aria-label="操作模式选择">
+        <button type="button" class="mode-tab" role="tab" data-bind-mode="desktop" aria-selected="false">
+          <span class="mode-tab-title"><span>前台模式</span><span class="badge">desktop</span></span>
+          <span class="mode-tab-desc">全屏桌面 GDI 截图 + 前台 SendInput 键鼠</span>
+        </button>
+        <button type="button" class="mode-tab" role="tab" data-bind-mode="wgc_msg" aria-selected="false">
+          <span class="mode-tab-title"><span>后台 · 零注入</span><span class="badge">wgc_msg</span></span>
+          <span class="mode-tab-desc">WGC / PrintWindow 后台抓帧 + PostMessageW</span>
+        </button>
+        <button type="button" class="mode-tab" role="tab" data-bind-mode="native_hook" aria-selected="false">
+          <span class="mode-tab-title"><span>后台 · 完整 Hook</span><span class="badge">native_hook</span></span>
+          <span class="mode-tab-desc">WGC 后台抓帧 + opendive_hook.dll（焦点/光标/按键伪装）</span>
+        </button>
+      </div>
+
+      <div class="preview-stage-wrap" id="preview-stage-wrap">
+        <div class="preview-canvas-box" id="preview-canvas-box">
+          <canvas id="mode-preview-canvas" tabindex="0" width="960" height="540" aria-label="实时游戏画面交互测试区"></canvas>
+          <div id="preview-kbd-badge" class="preview-kbd-badge">点击画面聚焦并透传全部键盘输入</div>
+          <div id="preview-overlay-msg" class="preview-overlay-msg">正在抓取实时画面…</div>
+        </div>
+      </div>
+
+      <div class="mode-step-footer">
+        <div class="mode-step-telemetry">
+          <span id="preview-coord-readout">坐标: —</span>
+          <span id="preview-last-input">点击画面或敲击键盘即可实时测试</span>
+          <button type="button" class="btn subtle sm" id="btn-preview-release" title="紧急释放全部按住的键鼠">释放按键</button>
+        </div>
+        <div class="mode-step-actions">
+          <button type="button" class="btn sm" id="btn-mode-cancel">取消</button>
+          <button type="button" class="btn primary sm" id="btn-mode-confirm">确认</button>
+        </div>
       </div>
     </div>
-    <p class="dialog-desc" style="margin-bottom:10px">绑定单个 Win32 窗口后，WGC 后台采集、图色/OCR、直接键鼠控制和 Agent 会话都将自动作用于该窗口（支持遮挡状态操作，请勿最小化目标窗口）。</p>
-    <div class="target-controls-row">
-      <input type="search" id="target-window-search" placeholder="搜索窗口标题、类名或 PID…" aria-label="筛选窗口">
-      <select id="target-bind-mode" aria-label="绑定模式">
-        <option value="wgc_msg">wgc_msg（WGC + PostMessage）</option>
-        <option value="native_hook">native_hook（Phase 1 回退 WGC）</option>
-      </select>
-    </div>
-    <div id="target-mode-note" class="target-mode-note" hidden></div>
-    <div id="target-window-list" class="rec-list">点击「刷新窗口」加载可用窗口…</div>
-    <form method="dialog" class="dialog-actions">
-      <button type="submit" value="close" class="btn primary sm">关闭</button>
-    </form>
   </dialog>
 
   <!-- ===== Dialog: Local Recordings ===== -->
@@ -2547,6 +2925,10 @@
       recBaseDir: '',
       previewingRecName: null,
       targetStatus: null,
+      sessionTargets: {},
+      liveSessions: {},
+      targetDialogConvId: null,
+      targetDialogTitle: '',
       windowsList: [],
     };
 
@@ -2851,6 +3233,15 @@
 
     // ===== Render Empty Welcome =====
     function renderWelcome(box) {
+      const convId = state.conversationId;
+      const curTarget = (convId && state.sessionTargets?.[convId]) || state.targetStatus;
+      const isBound = !!(curTarget && curTarget.bound && curTarget.target);
+      const t = isBound ? curTarget.target : null;
+      const hexHwnd = t ? '0x' + Number(t.hwnd).toString(16).toUpperCase() : '';
+      const modeText = isBound
+        ? (curTarget.hook_active ? '后台模式 · native_hook' : `后台模式 · ${curTarget.effective_mode || curTarget.mode}`)
+        : '前台模式 · 全屏桌面';
+
       const wrap = document.createElement('div');
       wrap.className = 'chat-welcome';
       wrap.innerHTML = `
@@ -2858,7 +3249,28 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
         </div>
         <h2>有什么可以帮你操作桌面？</h2>
-        <p>发送第一条指令即可启动实时桌面 Agent。每个左侧对话都会保留独立逻辑上下文，暂停或重连后可无缝续聊。</p>
+        <p>每个对话都可以独立绑定不同后台窗口并同时并行执行；不绑定窗口则直接在前台桌面模式运行。</p>
+        <div class="welcome-bind-card${isBound ? ' bound' : ''}" id="welcome-bind-card">
+          <div class="welcome-bind-info">
+            <div class="welcome-bind-title">
+              <span>${isBound ? '已绑定后台窗口' : '运行目标：前台全屏桌面'}</span>
+              <span class="badge ${isBound ? 'ok' : ''}">${esc(modeText)}</span>
+              ${isBound && t.exe_name ? `<span class="target-exe-badge">${esc(t.exe_name)}</span>` : ''}
+            </div>
+            <div class="welcome-bind-sub">${
+              isBound
+                ? `${esc(t.title)} · PID ${t.pid} · ${t.client_w}×${t.client_h} · ${hexHwnd}`
+                : '点击右侧按钮遍历当前所有窗口并按文件名/标题搜索，选中即自动进入后台模式'
+            }</div>
+          </div>
+          <div class="welcome-bind-actions">
+            <button type="button" class="btn ${isBound ? 'sm' : 'primary sm'}" id="btn-welcome-bind">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="18" x2="12" y2="21"/></svg>
+              <span>${isBound ? '更换绑定窗口' : '选择绑定窗口'}</span>
+            </button>
+            ${isBound ? '<button type="button" class="btn sm danger" id="btn-welcome-unbind">切回前台</button>' : ''}
+          </div>
+        </div>
         <div class="welcome-prompts">
           <button type="button" class="prompt-chip" data-prompt="帮我查看当前屏幕内容，并总结正在进行的任务。">
             <strong>查看当前屏幕状态</strong>
@@ -2878,6 +3290,12 @@
           </button>
         </div>
       `;
+      wrap.querySelector('#btn-welcome-bind')?.addEventListener('click', () => {
+        openTargetPicker(state.conversationId, '新对话');
+      });
+      wrap.querySelector('#btn-welcome-unbind')?.addEventListener('click', async () => {
+        await unbindTargetFor(state.conversationId);
+      });
       wrap.querySelectorAll('.prompt-chip').forEach((btn) => {
         btn.addEventListener('click', () => {
           const ta = $('agent-input');
@@ -2896,11 +3314,19 @@
         const allMessages = res.messages || [];
         const currentId = res.conversation_id;
         state.conversationId = currentId;
+        state.sessionTargets = res.session_targets || {};
+        state.liveSessions = res.live_sessions || {};
 
         if (res.live) renderLive(res.live);
+        if (res.target) renderTargetStatus(res.target, false);
 
         // Build session metadata sorted by most recent message
-        const sessionIds = Array.from(new Set([...(res.sessions || []), currentId].filter(Boolean)));
+        const sessionIds = Array.from(new Set([
+          ...(res.sessions || []),
+          ...Object.keys(state.sessionTargets || {}),
+          ...Object.keys(state.liveSessions || {}),
+          currentId,
+        ].filter(Boolean)));
         const sessionMeta = sessionIds.map((id) => {
           const msgs = allMessages.filter((m) => m.conversation_id === id);
           const firstUser = msgs.find((m) => m.role === 'user');
@@ -2914,7 +3340,9 @@
               ).replace(/\s+/g, ' ').slice(0, 40)
             : '暂无消息';
           const lastTs = lastMsg ? Number(lastMsg.timestamp_ms || 0) : (id === currentId ? Number.MAX_SAFE_INTEGER : 0);
-          return { id, title: title || '新对话', preview, lastTs, count: msgs.length };
+          const targetSt = state.sessionTargets?.[id] || null;
+          const liveSt = state.liveSessions?.[id] || null;
+          return { id, title: title || '新对话', preview, lastTs, count: msgs.length, targetSt, liveSt };
         });
         sessionMeta.sort((a, b) => b.lastTs - a.lastTs);
 
@@ -2922,42 +3350,87 @@
         $('chat-header-title').textContent = activeMeta ? activeMeta.title : '新对话';
         $('session-count').textContent = String(sessionMeta.length);
 
+        const runningCount = Object.values(state.liveSessions || {}).filter((ls) => ls && (ls.state === 'Live' || ls.state === 'Connecting')).length;
         const liveState = res.live?.state || 'Idle';
         const sidText = res.live?.session_id ? ' · 会话 ' + res.live.session_id.slice(0, 12) : '';
-        $('agent-session-state').textContent =
+        const parallelHint = runningCount > 1 ? ` · 共 ${runningCount} 个会话并行中` : '';
+        $('agent-session-state').textContent = (
           liveState === 'Live' ? `实时运行中${sidText}` :
           liveState === 'Connecting' ? '正在建立连接…' :
           liveState === 'Error' ? '上次会话异常 · 发送消息可重试' :
-          '空闲 · 发送消息即可启动或续跑当前上下文';
+          '空闲 · 发送消息即可启动或续跑当前上下文'
+        ) + parallelHint;
 
-        // Re-render session list only if changed
-        const sessionSig = currentId + '|' + sessionMeta.map((s) => `${s.id}:${s.count}:${s.lastTs}`).join(',');
+        // Re-render session list only if changed (includes per-session bind & live states)
+        const sessionSig = currentId + '|' + sessionMeta.map((s) => {
+          const bHwnd = s.targetSt?.bound ? s.targetSt.target?.hwnd : 0;
+          const bMode = s.targetSt?.bound ? (s.targetSt.effective_mode || s.targetSt.mode || '') : '';
+          const lState = s.liveSt?.state || '';
+          return `${s.id}:${s.count}:${s.lastTs}:${bHwnd}:${bMode}:${lState}`;
+        }).join(',');
         if (state.lastSessionSig !== sessionSig) {
           state.lastSessionSig = sessionSig;
           const nav = $('agent-sessions');
           nav.replaceChildren();
           for (const s of sessionMeta) {
-            const item = document.createElement('button');
-            item.type = 'button';
+            const isBound = !!(s.targetSt && s.targetSt.bound && s.targetSt.target);
+            const tInfo = isBound ? s.targetSt.target : null;
+            const liveStName = s.liveSt?.state || '';
+            const isRunning = liveStName === 'Live' || liveStName === 'Connecting';
+
+            const item = document.createElement('div');
             item.className = 'session-item' + (s.id === currentId ? ' active' : '');
+            item.setAttribute('role', 'button');
+            item.tabIndex = 0;
             item.title = s.id;
 
             const top = document.createElement('div');
             top.className = 'session-item-top';
+
+            if (isRunning) {
+              const dot = document.createElement('span');
+              dot.className = 'session-live-dot' + (liveStName === 'Connecting' ? ' conn' : '');
+              dot.title = liveStName === 'Live' ? '该会话实时运行中' : '正在连接中';
+              top.append(dot);
+            }
+
             const titleEl = document.createElement('span');
             titleEl.className = 'session-item-title';
             titleEl.textContent = s.title;
+
+            const bindBtn = document.createElement('button');
+            bindBtn.type = 'button';
+            bindBtn.className = 'session-bind-btn' + (isBound ? ' bound' : '');
+            bindBtn.setAttribute('aria-label', isBound ? '更换或解绑后台窗口' : '绑定后台窗口');
+            bindBtn.title = isBound
+              ? `后台模式：${tInfo.exe_name ? tInfo.exe_name + ' · ' : ''}${tInfo.title} (0x${Number(tInfo.hwnd).toString(16).toUpperCase()})\n点击更换绑定或切回前台模式`
+              : '当前前台模式 · 点击选择绑定窗口进入后台模式';
+            bindBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="18" x2="12" y2="21"/></svg>';
+            bindBtn.addEventListener('click', (ev) => {
+              ev.stopPropagation();
+              openTargetPicker(s.id, s.title);
+            });
+
             const timeEl = document.createElement('span');
             timeEl.className = 'session-item-time';
             timeEl.textContent = s.lastTs && s.lastTs < Number.MAX_SAFE_INTEGER ? fmtTimeShort(s.lastTs) : '';
-            top.append(titleEl, timeEl);
+            top.append(titleEl, bindBtn, timeEl);
+
+            item.append(top);
+            if (isBound) {
+              const bindTag = document.createElement('div');
+              bindTag.className = 'session-item-bind-tag';
+              bindTag.textContent = `后台 · ${tInfo.exe_name || tInfo.title}`;
+              bindTag.title = `${tInfo.exe_name ? tInfo.exe_name + ' · ' : ''}${tInfo.title}`;
+              item.append(bindTag);
+            }
 
             const prevEl = document.createElement('div');
             prevEl.className = 'session-item-preview';
             prevEl.textContent = s.preview;
+            item.append(prevEl);
 
-            item.append(top, prevEl);
-            item.addEventListener('click', async () => {
+            const selectSession = async () => {
               closeMobileSidebar();
               if (s.id === state.conversationId) return;
               try {
@@ -2970,14 +3443,24 @@
               } catch (e) {
                 showToast('切换对话失败: ' + e.message);
               }
+            };
+            item.addEventListener('click', selectSession);
+            item.addEventListener('keydown', (ev) => {
+              if (ev.key === 'Enter' || ev.key === ' ') {
+                ev.preventDefault();
+                selectSession();
+              }
             });
             nav.append(item);
           }
         }
 
-        // Re-render messages only if changed
+        // Re-render messages only if changed (include bound target in sig when empty so welcome card updates live)
         const messages = allMessages.filter((m) => m.conversation_id === currentId);
-        const msgSig = currentId + '|' + messages.length + '|' + (messages.length ? messages[messages.length - 1].id : 0);
+        const curBindSig = messages.length === 0
+          ? '|' + (res.target?.bound ? `${res.target.target?.hwnd}:${res.target.effective_mode}:${res.target.hook_active}` : 'desktop')
+          : '';
+        const msgSig = currentId + '|' + messages.length + '|' + (messages.length ? messages[messages.length - 1].id : 0) + curBindSig;
         if (state.lastMsgSig !== msgSig) {
           const shouldStick = forceScroll || isNearBottom(chatScroll, 120);
           state.lastMsgSig = msgSig;
@@ -3266,7 +3749,7 @@
       }
     }).catch(() => {});
 
-    // ===== Record Mode Checkbox =====
+    // ===== Record Mode & Auto-Continue Checkboxes =====
     const RECORD_MODE_KEY = 'opendive_record_mode';
     const recordCheckbox = $('agent-record-mode');
     const recordToggleLabel = $('record-toggle-label');
@@ -3278,17 +3761,35 @@
     syncRecordToggleUi();
     recordCheckbox.addEventListener('change', syncRecordToggleUi);
 
+    const AUTO_CONTINUE_KEY = 'opendive_auto_continue';
+    const autoContinueCheckbox = $('agent-auto-continue');
+    const autoContinueToggleLabel = $('auto-continue-toggle-label');
+    function syncAutoContinueToggleUi() {
+      autoContinueToggleLabel.classList.toggle('checked', autoContinueCheckbox.checked);
+      localStorage.setItem(AUTO_CONTINUE_KEY, autoContinueCheckbox.checked ? '1' : '0');
+    }
+    autoContinueCheckbox.checked = localStorage.getItem(AUTO_CONTINUE_KEY) === '1';
+    syncAutoContinueToggleUi();
+    autoContinueCheckbox.addEventListener('change', syncAutoContinueToggleUi);
+
     $('agent-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       const text = agentInput.value.trim();
       if (!text) return;
       const sendBtn = $('agent-send-btn');
       const record = recordCheckbox.checked;
+      const autoContinue = autoContinueCheckbox.checked;
       sendBtn.disabled = true;
       try {
         const res = await api('/api/agent/message', {
           method: 'POST',
-          body: JSON.stringify({ text, skills: state.selectedSkills, record }),
+          body: JSON.stringify({
+            conversation_id: state.conversationId,
+            text,
+            skills: state.selectedSkills,
+            record,
+            auto_continue: autoContinue,
+          }),
         });
         agentInput.value = '';
         autoResizeTextarea();
@@ -3325,8 +3826,11 @@
 
     $('agent-stop-session').addEventListener('click', async () => {
       try {
-        await api('/api/agent/stop', { method: 'POST', body: '{}' });
-        showToast('已请求停止当前实时任务');
+        await api('/api/agent/stop', {
+          method: 'POST',
+          body: JSON.stringify({ conversation_id: state.conversationId }),
+        });
+        showToast('已请求停止当前对话的实时任务（不影响其他并行后台对话）');
       } catch (e) {
         showToast('停止失败: ' + e.message);
       }
@@ -3770,16 +4274,42 @@
       $('rec-player-wrap').hidden = true;
     });
 
-    // ===== Target Window Picker =====
+    // ===== Target Window Picker & Live Mode Test Sandbox =====
+    const previewState = {
+      step: 'pick',           // 'pick' | 'mode'
+      selectedWin: null,      // WindowInfo chosen in step 1
+      activeMode: 'wgc_msg',  // 'desktop' | 'wgc_msg' | 'native_hook'
+      initialBinding: null,   // snapshot of session target before entering mode step (for cancel rollback)
+      confirmed: false,
+      loopGen: 0,
+      abortCtrl: null,
+      origW: 1280,
+      origH: 720,
+      frameW: 960,
+      frameH: 540,
+      dispW: 960,
+      dispH: 540,
+      fpsCount: 0,
+      fpsWindowStart: 0,
+      ws: null,
+      wsReqId: 1,
+      heldKeys: new Set(),
+      heldMouseBtn: null,
+      mouseDownAt: 0,
+      lastMoveSentAt: 0,
+    };
+
+    function getDialogTargetStatus() {
+      const cid = state.targetDialogConvId || state.conversationId;
+      return (cid && state.sessionTargets?.[cid]) || (cid === state.conversationId ? state.targetStatus : null);
+    }
+
     function updateTargetModeNote() {
       const noteEl = $('target-mode-note');
-      const selectedMode = $('target-bind-mode').value;
-      const serverNote = state.targetStatus?.note || '';
+      const curSt = getDialogTargetStatus();
+      const serverNote = curSt?.note || '';
       if (serverNote) {
         noteEl.textContent = serverNote;
-        noteEl.hidden = false;
-      } else if (selectedMode === 'native_hook') {
-        noteEl.textContent = 'Phase 1 提示：选择 native_hook 将平滑回退至 wgc_msg（WGC + PostMessage）直到 Phase 2 IPC 接入。';
         noteEl.hidden = false;
       } else {
         noteEl.textContent = '';
@@ -3787,69 +4317,760 @@
       }
     }
 
-    function renderTargetStatus(status) {
-      if (!status) return;
-      state.targetStatus = status;
-      const btn = $('btn-open-target');
-      const label = $('target-btn-label');
+    function renderDialogTargetHeader() {
+      const cid = state.targetDialogConvId || state.conversationId;
+      const status = getDialogTargetStatus();
+      const titleEl = $('target-dialog-title');
       const summary = $('target-current-summary');
       const unbindBtn = $('btn-unbind-target');
-      const modeSel = $('target-bind-mode');
+      const labelTitle = state.targetDialogTitle || (cid ? `会话 ${cid.slice(0, 8)}` : '当前会话');
+      titleEl.textContent = `选择绑定窗口 · ${labelTitle}`;
 
-      if (status.bound && status.target) {
+      if (status && status.bound && status.target) {
         const t = status.target;
         const hexHwnd = '0x' + Number(t.hwnd).toString(16).toUpperCase();
-        btn.classList.add('bound');
-        label.textContent = t.title || hexHwnd;
-        btn.title = `已绑定窗口：${t.title}\nHWND: ${hexHwnd} · PID: ${t.pid} · ${t.client_w}×${t.client_h}\n模式: ${status.mode}${status.note ? '\n' + status.note : ''}`;
-        summary.textContent = `已绑定：${t.title}（${hexHwnd} · ${t.client_w}×${t.client_h} · ${status.mode}）`;
+        const exePrefix = t.exe_name ? `[${t.exe_name}] ` : '';
+        const hookTag = status.hook_active
+          ? ` · Hook 已激活 (${status.hook?.active_hooks_mask_hex || 'active'})`
+          : '';
+        summary.textContent = `后台模式：${exePrefix}${t.title}（${hexHwnd} · ${t.client_w}×${t.client_h} · ${status.effective_mode || status.mode}${hookTag}）`;
         unbindBtn.disabled = false;
-        if (status.mode === 'wgc_msg' || status.mode === 'native_hook') {
-          modeSel.value = status.mode;
-        }
       } else {
-        btn.classList.remove('bound');
-        label.textContent = '全屏桌面';
-        btn.title = '当前模式：全屏桌面（点击选择并绑定单个后台窗口）';
-        summary.textContent = '当前模式：全屏桌面';
+        summary.textContent = '当前模式：前台模式（全屏桌面 · 未绑定窗口）';
         unbindBtn.disabled = true;
       }
       updateTargetModeNote();
-      if ($('target-dialog').open) {
+    }
+
+    function renderTargetStatus(status, refreshDialog = true) {
+      if (!status) return;
+      const cid = status.conversation_id || state.conversationId;
+      if (cid) {
+        if (status.bound) {
+          state.sessionTargets[cid] = status;
+        } else {
+          delete state.sessionTargets[cid];
+        }
+      }
+      if (!cid || cid === state.conversationId) {
+        state.targetStatus = status;
+        const btn = $('btn-open-target');
+        const label = $('target-btn-label');
+
+        if (status.bound && status.target) {
+          const t = status.target;
+          const hexHwnd = '0x' + Number(t.hwnd).toString(16).toUpperCase();
+          const hookTag = status.hook_active
+            ? (status.input_locked
+                ? ` · Hook 控制锁定中 (${status.hook?.active_hooks_mask_hex || 'active'})`
+                : ` · Hook 待命未锁 (${status.hook?.active_hooks_mask_hex || 'standby'})`)
+            : '';
+          btn.classList.add('bound');
+          label.textContent = t.exe_name || t.title || hexHwnd;
+          btn.title = `后台模式已绑定：${t.exe_name ? t.exe_name + ' · ' : ''}${t.title}\nHWND: ${hexHwnd} · PID: ${t.pid} · ${t.client_w}×${t.client_h}\n模式: ${status.effective_mode || status.mode}${hookTag}${status.note ? '\n' + status.note : ''}`;
+        } else {
+          btn.classList.remove('bound');
+          label.textContent = '前台模式';
+          btn.title = '当前模式：前台全屏桌面（点击选择绑定窗口切换后台模式）';
+        }
+      }
+      if (refreshDialog && $('target-dialog').open && previewState.step === 'pick') {
+        renderDialogTargetHeader();
         renderWindowsList();
       }
     }
 
-    async function loadTargetStatus() {
+    async function loadTargetStatus(conversationId = null) {
       try {
-        const res = await api('/api/target/status');
+        const cid = conversationId || state.conversationId;
+        const q = cid ? '?conversation_id=' + encodeURIComponent(cid) : '';
+        const res = await api('/api/target/status' + q);
         renderTargetStatus(res);
       } catch (_) {}
     }
 
-    async function bindTargetWindow(win) {
-      const mode = $('target-bind-mode').value || 'wgc_msg';
+    function setTargetDialogStep(step) {
+      previewState.step = step;
+      const dlg = $('target-dialog');
+      $('target-step-pick').hidden = step !== 'pick';
+      $('target-step-mode').hidden = step !== 'mode';
+      dlg.classList.toggle('mode-step', step === 'mode');
+    }
+
+    async function openTargetPicker(conversationId = null, sessionTitle = '') {
+      stopPreviewStream();
+      const cid = conversationId || state.conversationId;
+      state.targetDialogConvId = cid;
+      state.targetDialogTitle = sessionTitle || $('chat-header-title')?.textContent || '新对话';
+      previewState.selectedWin = null;
+      previewState.initialBinding = null;
+      previewState.confirmed = false;
+      setTargetDialogStep('pick');
+      $('target-window-search').value = '';
+      renderDialogTargetHeader();
+      $('target-dialog').showModal();
+      $('target-window-search').focus();
+      await Promise.all([loadTargetStatus(cid), loadWindowsList()]);
+    }
+
+    function ensurePreviewWs() {
+      if (previewState.ws && (previewState.ws.readyState === WebSocket.OPEN || previewState.ws.readyState === WebSocket.CONNECTING)) {
+        return previewState.ws;
+      }
       try {
-        const res = await api('/api/target/bind', {
+        const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const ws = new WebSocket(`${proto}//${location.host}/ws`);
+        ws.onclose = () => {
+          if (previewState.ws === ws) previewState.ws = null;
+        };
+        ws.onerror = () => {};
+        previewState.ws = ws;
+        return ws;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function closePreviewWs() {
+      if (previewState.ws) {
+        try { previewState.ws.close(); } catch (_) {}
+        previewState.ws = null;
+      }
+    }
+
+    function sendPreviewInput(commands, coordSpace = null) {
+      const cid = state.targetDialogConvId || state.conversationId;
+      const cs = coordSpace || (previewState.activeMode === 'desktop' ? 'screen' : 'client');
+      const payload = {
+        conversation_id: cid,
+        coord_space: cs,
+        release_on_end: false,
+        commands,
+      };
+      const ws = previewState.ws;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({
+          id: previewState.wsReqId++,
+          op: 'input.exec',
+          params: payload,
+        }));
+        return;
+      }
+      fetch('/api/input/exec', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }).catch(() => {});
+    }
+
+    function sendPreviewReleaseAll() {
+      previewState.heldKeys.clear();
+      previewState.heldMouseBtn = null;
+      const cid = state.targetDialogConvId || state.conversationId;
+      const ws = previewState.ws;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({
+          id: previewState.wsReqId++,
+          op: 'input.release',
+          params: { conversation_id: cid },
+        }));
+        return;
+      }
+      fetch('/api/input/release', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ conversation_id: cid }),
+      }).catch(() => {});
+    }
+
+    function stopPreviewStream() {
+      previewState.loopGen++;
+      if (previewState.abortCtrl) {
+        try { previewState.abortCtrl.abort(); } catch (_) {}
+        previewState.abortCtrl = null;
+      }
+      if (previewState.heldKeys.size > 0 || previewState.heldMouseBtn) {
+        sendPreviewReleaseAll();
+      }
+    }
+
+    function layoutPreviewCanvas() {
+      if (previewState.step !== 'mode') return;
+      const canvas = $('mode-preview-canvas');
+      const ow = Math.max(1, previewState.origW || 1280);
+      const oh = Math.max(1, previewState.origH || 720);
+      const vw = Math.max(360, window.innerWidth || 1280);
+      const vh = Math.max(320, window.innerHeight || 720);
+      // Scale proportionally to 80% of browser viewport (clamped so dialog header/tabs/footer stay visible without scrollbars)
+      const targetMaxW = Math.floor(vw * 0.80);
+      const targetMaxH = Math.min(Math.floor(vh * 0.80), Math.max(220, Math.floor(vh * 0.94) - 215));
+      const scale = Math.min(targetMaxW / ow, targetMaxH / oh);
+      const dispW = Math.max(160, Math.round(ow * scale));
+      const dispH = Math.max(90, Math.round(oh * scale));
+      previewState.dispW = dispW;
+      previewState.dispH = dispH;
+      canvas.style.width = dispW + 'px';
+      canvas.style.height = dispH + 'px';
+    }
+
+    function showPreviewOverlay(text, isErr = false) {
+      const el = $('preview-overlay-msg');
+      if (!text) {
+        el.hidden = true;
+        el.textContent = '';
+        el.classList.remove('err');
+      } else {
+        el.hidden = false;
+        el.textContent = text;
+        el.classList.toggle('err', !!isErr);
+      }
+    }
+
+    function updateModeTabButtons() {
+      document.querySelectorAll('#target-step-mode .mode-tab').forEach((btn) => {
+        const on = btn.dataset.bindMode === previewState.activeMode;
+        btn.classList.toggle('active', on);
+        btn.setAttribute('aria-selected', String(on));
+      });
+    }
+
+    function startPreviewLoop() {
+      stopPreviewStream();
+      const myGen = ++previewState.loopGen;
+      const canvas = $('mode-preview-canvas');
+      const ctx = canvas.getContext('2d');
+      const cid = state.targetDialogConvId || state.conversationId;
+      previewState.fpsCount = 0;
+      previewState.fpsWindowStart = performance.now();
+      $('mode-fps-badge').textContent = '… FPS';
+
+      const tick = async () => {
+        if (myGen !== previewState.loopGen || previewState.step !== 'mode' || !$('target-dialog').open) {
+          return;
+        }
+        const t0 = performance.now();
+        const ctrl = new AbortController();
+        previewState.abortCtrl = ctrl;
+        try {
+          const ow = Math.max(1, previewState.origW || 1280);
+          const oh = Math.max(1, previewState.origH || 720);
+          const reqW = Math.min(1280, Math.max(480, Math.round(previewState.dispW || 960)));
+          const reqH = Math.max(240, Math.round(reqW * oh / ow));
+          const cs = previewState.activeMode === 'desktop' ? 'screen' : 'frame';
+          const q = new URLSearchParams({
+            conversation_id: cid || '',
+            fresh: '1',
+            format: 'bmp',
+            coord_space: cs,
+            width: String(reqW),
+            height: String(reqH),
+            _t: String(Date.now()),
+          });
+          const res = await fetch('/api/vision/frame?' + q.toString(), {
+            signal: ctrl.signal,
+            cache: 'no-store',
+          });
+          if (myGen !== previewState.loopGen) return;
+          if (!res.ok) {
+            const errJson = await res.json().catch(() => ({}));
+            throw new Error(errJson.error || ('HTTP ' + res.status));
+          }
+          const sw = parseInt(res.headers.get('X-Screen-Width') || '0', 10);
+          const sh = parseInt(res.headers.get('X-Screen-Height') || '0', 10);
+          const fw = parseInt(res.headers.get('X-Frame-Width') || '0', 10);
+          const fh = parseInt(res.headers.get('X-Frame-Height') || '0', 10);
+          const src = res.headers.get('X-Frame-Source') || '';
+          const blob = await res.blob();
+          if (myGen !== previewState.loopGen) return;
+
+          const bmp = await createImageBitmap(blob);
+          if (myGen !== previewState.loopGen) {
+            bmp.close();
+            return;
+          }
+          if (sw > 0 && sh > 0 && (sw !== previewState.origW || sh !== previewState.origH)) {
+            previewState.origW = sw;
+            previewState.origH = sh;
+            layoutPreviewCanvas();
+          }
+          previewState.frameW = fw || bmp.width;
+          previewState.frameH = fh || bmp.height;
+          if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+            canvas.width = bmp.width;
+            canvas.height = bmp.height;
+          }
+          ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+          bmp.close();
+          showPreviewOverlay('');
+
+          const srcBadge = $('mode-source-badge');
+          srcBadge.textContent = src || 'ready';
+          srcBadge.className = 'badge ok';
+
+          previewState.fpsCount++;
+          const now = performance.now();
+          if (now - previewState.fpsWindowStart >= 1000) {
+            const fps = (previewState.fpsCount * 1000) / (now - previewState.fpsWindowStart);
+            $('mode-fps-badge').textContent = fps.toFixed(1) + ' FPS';
+            previewState.fpsCount = 0;
+            previewState.fpsWindowStart = now;
+          }
+        } catch (err) {
+          if (err?.name === 'AbortError' || myGen !== previewState.loopGen) return;
+          showPreviewOverlay('抓帧失败：' + (err?.message || String(err)), true);
+          $('mode-source-badge').textContent = '抓帧失败';
+          $('mode-source-badge').className = 'badge err';
+        }
+        if (myGen !== previewState.loopGen) return;
+        const elapsed = performance.now() - t0;
+        const delay = Math.max(0, 125 - elapsed); // 8 FPS = 125ms interval
+        setTimeout(tick, delay);
+      };
+      tick();
+    }
+
+    async function switchPreviewMode(mode) {
+      const win = previewState.selectedWin;
+      const cid = state.targetDialogConvId || state.conversationId;
+      if (!win) return;
+      stopPreviewStream();
+      previewState.activeMode = mode;
+      updateModeTabButtons();
+
+      const hookBadge = $('mode-hook-badge');
+      const confirmBtn = $('btn-mode-confirm');
+      confirmBtn.disabled = true;
+      hookBadge.hidden = true;
+      $('mode-source-badge').textContent = '切换中…';
+      $('mode-source-badge').className = 'badge';
+      showPreviewOverlay(
+        mode === 'desktop' ? '正在切换前台模式并抓取桌面画面…'
+        : mode === 'native_hook' ? '正在注入 opendive_hook.dll 并抓取后台画面…'
+        : '正在建立 WGC 后台抓帧…'
+      );
+
+      try {
+        let status;
+        if (mode === 'desktop') {
+          status = await api('/api/target/unbind', {
+            method: 'POST',
+            body: JSON.stringify({ conversation_id: cid }),
+          });
+          $('preview-last-input').textContent = '前台模式就绪：点击画面或按键将发送到当前前台桌面';
+        } else {
+          status = await api('/api/target/bind', {
+            method: 'POST',
+            body: JSON.stringify({
+              conversation_id: cid,
+              hwnd: win.hwnd,
+              mode,
+              lock_input: mode === 'native_hook',
+            }),
+          });
+          if (mode === 'native_hook') {
+            hookBadge.hidden = false;
+            if (status.hook_active) {
+              hookBadge.className = 'badge ok';
+              hookBadge.textContent = `Hook ${status.hook?.active_hooks_mask_hex || '0x1FFF'} · 测试锁定中`;
+            } else {
+              hookBadge.className = 'badge warn';
+              hookBadge.textContent = 'Hook 未就绪';
+            }
+          }
+          $('preview-last-input').textContent = `${mode} 就绪：点击画面或敲键盘直接向后台窗口发送测试指令（点「确认」后自动解锁游戏输入）`;
+        }
+        renderTargetStatus(status, false);
+        if (status.target && status.target.client_w > 0 && status.target.client_h > 0) {
+          previewState.origW = status.target.client_w;
+          previewState.origH = status.target.client_h;
+        }
+        layoutPreviewCanvas();
+        ensurePreviewWs();
+        startPreviewLoop();
+        confirmBtn.disabled = false;
+        $('mode-preview-canvas').focus();
+      } catch (e) {
+        confirmBtn.disabled = true;
+        showPreviewOverlay(`切换 ${mode} 失败：${e.message}`, true);
+        $('mode-source-badge').textContent = '绑定失败';
+        $('mode-source-badge').className = 'badge err';
+        if (mode === 'native_hook') {
+          hookBadge.hidden = false;
+          hookBadge.className = 'badge err';
+          hookBadge.textContent = '注入失败';
+        }
+      }
+    }
+
+    async function enterModeSelectionStep(win) {
+      if (win.is_minimized) {
+        showToast('该窗口当前处于最小化状态，请先还原窗口后再测试后台模式');
+        return;
+      }
+      const cid = state.targetDialogConvId || state.conversationId;
+      const curSt = getDialogTargetStatus();
+      // Save initial binding snapshot so Cancel/Back restores cleanly
+      previewState.initialBinding = (curSt && curSt.bound && curSt.target)
+        ? { hwnd: curSt.target.hwnd, mode: curSt.effective_mode || curSt.mode || 'wgc_msg' }
+        : null;
+      previewState.confirmed = false;
+      previewState.selectedWin = win;
+      previewState.origW = Math.max(1, win.client_w || 1280);
+      previewState.origH = Math.max(1, win.client_h || 720);
+
+      const hexHwnd = '0x' + Number(win.hwnd).toString(16).toUpperCase();
+      const heading = $('mode-target-heading');
+      heading.replaceChildren();
+      if (win.exe_name) {
+        const badge = document.createElement('span');
+        badge.className = 'target-exe-badge';
+        badge.textContent = win.exe_name;
+        heading.append(badge);
+      }
+      const span = document.createElement('span');
+      span.textContent = win.title;
+      heading.append(span);
+      $('mode-target-sub').textContent = `${win.class_name || 'Unknown'} · PID ${win.pid} · 原始 ${win.client_w}×${win.client_h} · ${hexHwnd}`;
+
+      setTargetDialogStep('mode');
+      layoutPreviewCanvas();
+
+      // Default to current mode if already bound to this window, else wgc_msg (safe zero-injection)
+      const initialMode = (previewState.initialBinding && previewState.initialBinding.hwnd === win.hwnd
+        && (previewState.initialBinding.mode === 'native_hook' || previewState.initialBinding.mode === 'wgc_msg'))
+        ? previewState.initialBinding.mode
+        : 'wgc_msg';
+      await switchPreviewMode(initialMode);
+    }
+
+    async function releasePreviewInputLock() {
+      const cid = state.targetDialogConvId || state.conversationId;
+      try {
+        const res = await api('/api/target/lock', {
           method: 'POST',
-          body: JSON.stringify({ hwnd: win.hwnd, mode }),
+          body: JSON.stringify({ conversation_id: cid, locked: false }),
+        });
+        renderTargetStatus(res, false);
+      } catch (_) {}
+    }
+
+    async function rollbackPreviewBindingIfNeeded() {
+      if (previewState.confirmed || previewState.step !== 'mode') return;
+      const cid = state.targetDialogConvId || state.conversationId;
+      const prev = previewState.initialBinding;
+      try {
+        let res;
+        if (prev && prev.hwnd) {
+          res = await api('/api/target/bind', {
+            method: 'POST',
+            body: JSON.stringify({
+              conversation_id: cid,
+              hwnd: prev.hwnd,
+              mode: prev.mode,
+              lock_input: false,
+            }),
+          });
+        } else {
+          res = await api('/api/target/unbind', {
+            method: 'POST',
+            body: JSON.stringify({ conversation_id: cid }),
+          });
+        }
+        renderTargetStatus(res, false);
+      } catch (_) {}
+    }
+
+    // Coordinate conversion from scaled preview canvas -> exact unscaled real coordinates
+    function canvasEventToRealCoords(ev) {
+      const canvas = $('mode-preview-canvas');
+      const rect = canvas.getBoundingClientRect();
+      const u = Math.min(1, Math.max(0, (ev.clientX - rect.left) / Math.max(1, rect.width)));
+      const v = Math.min(1, Math.max(0, (ev.clientY - rect.top) / Math.max(1, rect.height)));
+      const sw = Math.max(1, previewState.origW || 1280);
+      const sh = Math.max(1, previewState.origH || 720);
+      const realX = Math.round(u * (sw - 1));
+      const realY = Math.round(v * (sh - 1));
+      const localX = Math.round(ev.clientX - rect.left);
+      const localY = Math.round(ev.clientY - rect.top);
+      return { realX, realY, localX, localY, sw, sh };
+    }
+
+    function spawnPreviewRipple(localX, localY) {
+      const box = $('preview-canvas-box');
+      const dot = document.createElement('span');
+      dot.className = 'preview-click-ripple';
+      dot.style.left = localX + 'px';
+      dot.style.top = localY + 'px';
+      box.append(dot);
+      setTimeout(() => dot.remove(), 480);
+    }
+
+    function mapBrowserKeyToOpenDive(e) {
+      const code = e.code || '';
+      if (code.startsWith('Key') && code.length === 4) return code.slice(3).toLowerCase();
+      if (code.startsWith('Digit') && code.length === 6) return code.slice(5);
+      if (/^F([1-9]|1[0-2])$/.test(code)) return code.toLowerCase();
+      if (/^Numpad[0-9]$/.test(code)) return code.toLowerCase();
+      const codeMap = {
+        Enter: 'enter',
+        NumpadEnter: 'enter',
+        Escape: 'escape',
+        Backspace: 'backspace',
+        Tab: 'tab',
+        Space: 'space',
+        ArrowLeft: 'left',
+        ArrowRight: 'right',
+        ArrowUp: 'up',
+        ArrowDown: 'down',
+        Delete: 'delete',
+        Insert: 'insert',
+        Home: 'home',
+        End: 'end',
+        PageUp: 'pageup',
+        PageDown: 'pagedown',
+        ShiftLeft: 'lshift',
+        ShiftRight: 'rshift',
+        ControlLeft: 'lctrl',
+        ControlRight: 'rctrl',
+        AltLeft: 'lalt',
+        AltRight: 'ralt',
+        MetaLeft: 'metaleft',
+        MetaRight: 'metaright',
+        ContextMenu: 'contextmenu',
+        CapsLock: 'capslock',
+        NumLock: 'numlock',
+        ScrollLock: 'scrolllock',
+        Pause: 'pause',
+        PrintScreen: 'printscreen',
+        NumpadAdd: 'numpadadd',
+        NumpadSubtract: 'numpadsubtract',
+        NumpadMultiply: 'numpadmultiply',
+        NumpadDivide: 'numpaddivide',
+        NumpadDecimal: 'numpaddecimal',
+        Minus: '-',
+        Equal: '=',
+        BracketLeft: '[',
+        BracketRight: ']',
+        Backslash: '\\',
+        Semicolon: ';',
+        Quote: "'",
+        Backquote: '`',
+        Comma: ',',
+        Period: '.',
+        Slash: '/',
+      };
+      if (codeMap[code]) return codeMap[code];
+      if (e.key && e.key.length === 1) return e.key.toLowerCase();
+      return null;
+    }
+
+    const previewCanvas = $('mode-preview-canvas');
+    previewCanvas.addEventListener('contextmenu', (e) => e.preventDefault());
+    previewCanvas.addEventListener('focus', () => {
+      const b = $('preview-kbd-badge');
+      b.classList.add('focused');
+      b.textContent = '键盘透传已开启（含 ESC · 退出请点右下角）';
+    });
+    previewCanvas.addEventListener('blur', () => {
+      const b = $('preview-kbd-badge');
+      b.classList.remove('focused');
+      b.textContent = '点击画面聚焦并透传全部键盘输入';
+      if (previewState.heldKeys.size > 0 || previewState.heldMouseBtn) {
+        sendPreviewReleaseAll();
+      }
+    });
+    previewCanvas.addEventListener('pointermove', (e) => {
+      if (previewState.step !== 'mode') return;
+      const { realX, realY, sw, sh } = canvasEventToRealCoords(e);
+      $('preview-coord-readout').textContent = `真实坐标: (${realX}, ${realY}) / ${sw}×${sh}`;
+      const now = performance.now();
+      if (previewState.heldMouseBtn && now - previewState.lastMoveSentAt >= 35) {
+        previewState.lastMoveSentAt = now;
+        sendPreviewInput([{ type: 'move', x: realX, y: realY }]);
+      }
+    });
+    previewCanvas.addEventListener('mousedown', (e) => {
+      if (previewState.step !== 'mode') return;
+      e.preventDefault();
+      previewCanvas.focus();
+      const btnName = e.button === 2 ? 'right' : e.button === 1 ? 'middle' : 'left';
+      const { realX, realY, localX, localY, sw, sh } = canvasEventToRealCoords(e);
+      spawnPreviewRipple(localX, localY);
+      previewState.heldMouseBtn = btnName;
+      previewState.mouseDownAt = performance.now();
+      $('preview-coord-readout').textContent = `真实坐标: (${realX}, ${realY}) / ${sw}×${sh}`;
+      $('preview-last-input').textContent = `鼠标 ${btnName} 按下 @ (${realX}, ${realY})`;
+      sendPreviewInput([
+        { type: 'move', x: realX, y: realY },
+        { type: 'hold', button: btnName, x: realX, y: realY },
+      ]);
+    });
+    window.addEventListener('mouseup', (e) => {
+      if (previewState.step !== 'mode' || !previewState.heldMouseBtn) return;
+      const btnName = previewState.heldMouseBtn;
+      previewState.heldMouseBtn = null;
+      const { realX, realY } = canvasEventToRealCoords(e);
+      const heldMs = performance.now() - previewState.mouseDownAt;
+      const delay = Math.max(0, 48 - heldMs);
+      setTimeout(() => {
+        sendPreviewInput([
+          { type: 'move', x: realX, y: realY },
+          { type: 'release', button: btnName },
+        ]);
+        $('preview-last-input').textContent = `鼠标 ${btnName} 点击 @ (${realX}, ${realY})`;
+      }, delay);
+    });
+    previewCanvas.addEventListener('wheel', (e) => {
+      if (previewState.step !== 'mode') return;
+      e.preventDefault();
+      const { realX, realY } = canvasEventToRealCoords(e);
+      const dy = e.deltaY < 0 ? 120 : e.deltaY > 0 ? -120 : 0;
+      const dx = e.deltaX > 0 ? 120 : e.deltaX < 0 ? -120 : 0;
+      if (dx !== 0 || dy !== 0) {
+        sendPreviewInput([{ type: 'scroll', x: realX, y: realY, dx, dy }]);
+        $('preview-last-input').textContent = `滚轮 (${dx}, ${dy}) @ (${realX}, ${realY})`;
+      }
+    }, { passive: false });
+
+    previewCanvas.addEventListener('keydown', (e) => {
+      if (previewState.step !== 'mode') return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.repeat) return;
+      const mapped = mapBrowserKeyToOpenDive(e);
+      if (!mapped) return;
+      previewState.heldKeys.add(mapped);
+      sendPreviewInput([{ type: 'hold', key: mapped }]);
+      $('preview-last-input').textContent = `键盘按下: ${mapped}`;
+    });
+    previewCanvas.addEventListener('keyup', (e) => {
+      if (previewState.step !== 'mode') return;
+      e.preventDefault();
+      e.stopPropagation();
+      const mapped = mapBrowserKeyToOpenDive(e);
+      if (!mapped) return;
+      previewState.heldKeys.delete(mapped);
+      sendPreviewInput([{ type: 'release', key: mapped }]);
+      $('preview-last-input').textContent = `键盘松开: ${mapped}`;
+    });
+
+    window.addEventListener('resize', layoutPreviewCanvas);
+    window.addEventListener('beforeunload', () => {
+      if (previewState.step === 'mode') {
+        const cid = state.targetDialogConvId || state.conversationId;
+        try {
+          navigator.sendBeacon('/api/target/lock', JSON.stringify({ conversation_id: cid, locked: false }));
+        } catch (_) {}
+      }
+    });
+
+    document.querySelectorAll('#target-step-mode .mode-tab').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.bindMode;
+        if (mode) switchPreviewMode(mode);
+      });
+    });
+
+    $('btn-preview-release').addEventListener('click', () => {
+      sendPreviewReleaseAll();
+      $('preview-last-input').textContent = '已释放全部按住键鼠';
+      previewCanvas.focus();
+    });
+
+    $('btn-mode-back').addEventListener('click', async () => {
+      stopPreviewStream();
+      closePreviewWs();
+      await rollbackPreviewBindingIfNeeded();
+      setTargetDialogStep('pick');
+      renderDialogTargetHeader();
+      renderWindowsList();
+      $('target-window-search').focus();
+    });
+
+    $('btn-mode-cancel').addEventListener('click', async () => {
+      stopPreviewStream();
+      closePreviewWs();
+      await rollbackPreviewBindingIfNeeded();
+      setTargetDialogStep('pick');
+      if ($('target-dialog').open) $('target-dialog').close();
+      state.lastSessionSig = '';
+      state.lastMsgSig = '';
+      await loadAgentHistory(false);
+    });
+
+    $('btn-mode-confirm').addEventListener('click', async () => {
+      previewState.confirmed = true;
+      stopPreviewStream();
+      closePreviewWs();
+      // Immediately unlock target window input upon Confirm so user can freely intervene;
+      // input will lock automatically only while Skydive is actively executing.
+      await releasePreviewInputLock();
+      const win = previewState.selectedWin;
+      const mode = previewState.activeMode;
+      setTargetDialogStep('pick');
+      if ($('target-dialog').open) $('target-dialog').close();
+      state.lastSessionSig = '';
+      state.lastMsgSig = '';
+      await loadAgentHistory(false);
+      if (mode === 'desktop') {
+        showToast('已确认使用前台模式（全屏桌面）');
+      } else {
+        const tag = win?.exe_name ? `${win.exe_name} · ${win.title}` : (win?.title || '');
+        const unlockHint = mode === 'native_hook' ? ' · 已解除游戏锁定（Skydive 运行时自动锁定）' : '';
+        showToast(`已确认后台模式（${mode}）：${tag}${unlockHint}`);
+      }
+    });
+
+    $('target-dialog').addEventListener('cancel', (e) => {
+      // While keyboard passthrough is active on the live preview canvas, pass ESC to the target instead of closing
+      if (previewState.step === 'mode' && document.activeElement === previewCanvas) {
+        e.preventDefault();
+        return;
+      }
+    });
+    $('target-dialog').addEventListener('close', async () => {
+      const wasMode = previewState.step === 'mode';
+      stopPreviewStream();
+      closePreviewWs();
+      if (wasMode && !previewState.confirmed) {
+        await rollbackPreviewBindingIfNeeded();
+        state.lastSessionSig = '';
+        state.lastMsgSig = '';
+        await loadAgentHistory(false);
+      }
+      setTargetDialogStep('pick');
+    });
+
+    async function unbindTargetFor(conversationId = null) {
+      const cid = conversationId || state.targetDialogConvId || state.conversationId;
+      try {
+        const res = await api('/api/target/unbind', {
+          method: 'POST',
+          body: JSON.stringify({ conversation_id: cid }),
         });
         renderTargetStatus(res);
-        showToast(`已绑定窗口：${win.title}`);
+        state.lastSessionSig = '';
+        state.lastMsgSig = '';
+        await loadAgentHistory(false);
+        showToast('已切换为前台模式（全屏桌面）');
       } catch (e) {
-        showToast('绑定窗口失败: ' + e.message);
+        showToast('切换前台模式失败: ' + e.message);
       }
     }
 
     function renderWindowsList() {
       const listEl = $('target-window-list');
       const kw = ($('target-window-search').value || '').trim().toLowerCase();
-      const boundHwnd = state.targetStatus?.bound ? state.targetStatus?.target?.hwnd : null;
+      const curSt = getDialogTargetStatus();
+      const boundHwnd = curSt?.bound ? curSt?.target?.hwnd : null;
       const items = (state.windowsList || []).filter((w) => {
         if (!kw) return true;
-        return (w.title || '').toLowerCase().includes(kw)
+        const hex = '0x' + Number(w.hwnd).toString(16);
+        return (w.exe_name || '').toLowerCase().includes(kw)
+          || (w.title || '').toLowerCase().includes(kw)
           || (w.class_name || '').toLowerCase().includes(kw)
-          || String(w.pid || '').includes(kw);
+          || String(w.pid || '').includes(kw)
+          || hex.includes(kw);
       });
       listEl.replaceChildren();
       if (!items.length) {
@@ -3857,7 +5078,7 @@
         empty.className = 'card-subtitle';
         empty.style.padding = '20px 6px';
         empty.style.textAlign = 'center';
-        empty.textContent = kw ? '没有匹配筛选条件的可见窗口' : '未检测到可绑定的可见窗口，请点击「刷新窗口」重试';
+        empty.textContent = kw ? '没有匹配该文件名或标题的窗口' : '未检测到可见窗口，请点击「刷新 HWND」重试';
         listEl.append(empty);
         return;
       }
@@ -3871,13 +5092,19 @@
 
         const titleRow = document.createElement('div');
         titleRow.className = 'rec-item-title';
+        if (w.exe_name) {
+          const exeBadge = document.createElement('span');
+          exeBadge.className = 'target-exe-badge';
+          exeBadge.textContent = w.exe_name;
+          titleRow.append(exeBadge);
+        }
         const titleSpan = document.createElement('span');
         titleSpan.textContent = w.title;
         titleRow.append(titleSpan);
         if (isCurrent) {
           const b = document.createElement('span');
           b.className = 'badge ok';
-          b.textContent = '已绑定';
+          b.textContent = '已绑定（后台）';
           titleRow.append(b);
         }
         if (w.is_minimized) {
@@ -3897,8 +5124,8 @@
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = isCurrent ? 'btn sm' : 'btn primary sm';
-        btn.textContent = isCurrent ? '重新绑定' : '绑定';
-        btn.addEventListener('click', () => bindTargetWindow(w));
+        btn.textContent = isCurrent ? '测试 / 切模式' : '选择（后台）';
+        btn.addEventListener('click', () => enterModeSelectionStep(w));
 
         row.append(info, btn);
         listEl.append(row);
@@ -3907,7 +5134,7 @@
 
     async function loadWindowsList() {
       const listEl = $('target-window-list');
-      listEl.textContent = '正在枚举可见窗口…';
+      listEl.textContent = '正在遍历当前所有 HWND…';
       try {
         const res = await api('/api/windows');
         state.windowsList = res.windows || [];
@@ -3917,23 +5144,12 @@
       }
     }
 
-    $('btn-open-target').addEventListener('click', async () => {
-      $('target-dialog').showModal();
-      await loadTargetStatus();
-      await loadWindowsList();
+    $('btn-open-target').addEventListener('click', () => {
+      openTargetPicker(state.conversationId, $('chat-header-title').textContent);
     });
     $('btn-refresh-windows').addEventListener('click', loadWindowsList);
     $('target-window-search').addEventListener('input', renderWindowsList);
-    $('target-bind-mode').addEventListener('change', updateTargetModeNote);
-    $('btn-unbind-target').addEventListener('click', async () => {
-      try {
-        const res = await api('/api/target/unbind', { method: 'POST', body: '{}' });
-        renderTargetStatus(res);
-        showToast('已切回全屏桌面模式');
-      } catch (e) {
-        showToast('解绑失败: ' + e.message);
-      }
-    });
+    $('btn-unbind-target').addEventListener('click', () => unbindTargetFor(state.targetDialogConvId));
 
     function applySettingsToForm(s) {
       if (!s) return;
@@ -3956,8 +5172,10 @@
       try {
         const data = await api('/api/overview');
         $('kpi-dir').textContent = data.data_dir || '—';
+        if (data.session_targets) state.sessionTargets = data.session_targets;
+        if (data.live_sessions) state.liveSessions = data.live_sessions;
         renderLive(data.live);
-        if (data.target) renderTargetStatus(data.target);
+        if (data.target) renderTargetStatus(data.target, false);
         renderAccounts(data.accounts);
         if (updateForm) applySettingsToForm(data.settings);
       } catch (e) {

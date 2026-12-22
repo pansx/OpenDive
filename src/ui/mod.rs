@@ -15,6 +15,7 @@ use render::{
     draw_play_triangle, draw_rounded_rect_aa, draw_segment_aa, draw_shadow_pill, draw_sliders_icon,
     draw_spinner_arc, draw_wifi_alert_icon, measure_text_width, sd_rounded_box,
 };
+use std::collections::HashMap;
 use std::process::Command;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -124,6 +125,13 @@ impl RectF {
     }
 }
 
+struct RunningSession {
+    handle: SessionHandle,
+    ui_rx: mpsc::UnboundedReceiver<UiEvent>,
+    is_desktop: bool,
+    phase: UiPhase,
+}
+
 struct AppState {
     hwnd: win32::HWND,
     edit_hwnd: win32::HWND,
@@ -147,8 +155,7 @@ struct AppState {
     context_notes: Vec<String>,
     mic_enabled: Arc<AtomicBool>,
     mic_level: Arc<AtomicU32>,
-    session: Option<SessionHandle>,
-    ui_rx: Option<mpsc::UnboundedReceiver<UiEvent>>,
+    sessions: HashMap<String, RunningSession>,
     rt: tokio::runtime::Runtime,
 
     hover: Hit,
@@ -166,7 +173,7 @@ struct AppState {
 
 impl AppState {
     fn is_active(&self) -> bool {
-        matches!(self.phase, UiPhase::Connecting(_) | UiPhase::Live { .. })
+        !self.sessions.is_empty()
     }
 
     fn px(&self, logical: f32) -> i32 {
@@ -258,11 +265,36 @@ impl AppState {
     }
 
     fn start_session(&mut self, prompt: String) {
-        self.start_session_with_record(prompt, None);
+        let cid = self.shared.current_conversation_id();
+        self.start_session_for(cid, prompt, None, None);
     }
 
-    fn start_session_with_record(&mut self, prompt: String, record_override: Option<bool>) {
-        self.stop_session_internal();
+    fn start_session_for(
+        &mut self,
+        conversation_id: String,
+        prompt: String,
+        record_override: Option<bool>,
+        auto_continue_override: Option<bool>,
+    ) {
+        // Stop any previous run of this same logical conversation.
+        self.stop_session_for(&conversation_id);
+
+        let bound = self.shared.target.current_for(&conversation_id);
+        let is_desktop = bound.is_none() && self.opts.window_title.is_none();
+        if is_desktop {
+            // Only one foreground desktop session may control the physical mouse at a time;
+            // keep all other background bound-window sessions running concurrently!
+            let desktop_ids: Vec<String> = self
+                .sessions
+                .iter()
+                .filter(|(_, rs)| rs.is_desktop)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for old_id in desktop_ids {
+                self.stop_session_for(&old_id);
+            }
+        }
+
         self.last_prompt = prompt.clone();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let mic_enabled = self.mic_enabled.clone();
@@ -272,6 +304,7 @@ impl AppState {
 
         let settings = self.shared.store.lock().unwrap().settings();
         let cfg = SessionConfig {
+            conversation_id: conversation_id.clone(),
             prompt,
             model: self.opts.model.clone().unwrap_or(settings.model),
             reasoning: self.opts.reasoning.clone().unwrap_or(settings.reasoning),
@@ -282,34 +315,50 @@ impl AppState {
             proof_file: None,
             save_frame: None,
             timeout_secs: None,
-            enable_mic: !self.opts.force_no_mic && settings.enable_mic,
+            enable_mic: !self.opts.force_no_mic && settings.enable_mic && is_desktop,
             proxy_override: settings.proxy_override,
             debug_mode: self.opts.debug_mode || settings.debug_mode,
             debug_dir: self.opts.debug_dir.clone().or(settings.debug_dir),
             record_override,
+            auto_continue_override,
             idle_continue_secs: settings.idle_continue_secs,
             idle_stop_secs: settings.idle_stop_secs,
         };
 
-        self.session = Some(SessionHandle {
-            stop_flag: stop_flag.clone(),
-            steer_tx,
-        });
-        self.ui_rx = Some(ui_rx);
-        let connecting_label = if let Some(bound) = self.shared.target.current() {
+        let connecting_label = if let Some(b) = bound {
             logx::info(
                 "UI",
                 &format!(
-                    "Launching session targeting bound window '{}' (HWND 0x{:X}, {}x{})",
-                    bound.title, bound.hwnd, bound.client_w, bound.client_h
+                    "Launching concurrent background session {} targeting '{}' [{}] (HWND 0x{:X}, {}x{})",
+                    conversation_id, b.title, b.exe_name, b.hwnd, b.client_w, b.client_h
                 ),
             );
-            format!("Connecting [{}]…", bound.title)
+            format!("Connecting [{}]…", b.title)
         } else {
+            logx::info(
+                "UI",
+                &format!(
+                    "Launching foreground desktop session {}",
+                    conversation_id
+                ),
+            );
             "Connecting to Skydive…".to_string()
         };
-        self.phase = UiPhase::Connecting(connecting_label);
-        self.dirty = true;
+
+        let init_phase = UiPhase::Connecting(connecting_label);
+        self.sessions.insert(
+            conversation_id.clone(),
+            RunningSession {
+                handle: SessionHandle {
+                    stop_flag: stop_flag.clone(),
+                    steer_tx,
+                },
+                ui_rx,
+                is_desktop,
+                phase: init_phase.clone(),
+            },
+        );
+        self.sync_pill_phase();
 
         let shared = self.shared.clone();
         self.rt.spawn(async move {
@@ -327,6 +376,25 @@ impl AppState {
         self.render();
     }
 
+    fn sync_pill_phase(&mut self) {
+        let cur_id = self.shared.current_conversation_id();
+        if let Some(rs) = self.sessions.get(&cur_id) {
+            self.phase = rs.phase.clone();
+        } else if let Some(rs) = self.sessions.values().next() {
+            if self.sessions.len() > 1 {
+                self.phase = UiPhase::Live {
+                    status: format!("{} 个后台会话运行中", self.sessions.len()),
+                    action: String::new(),
+                    ai_message: String::new(),
+                    rtt_ms: 0.0,
+                };
+            } else {
+                self.phase = rs.phase.clone();
+            }
+        }
+        self.dirty = true;
+    }
+
     fn on_open_panel(&self) {
         if let Some(url) = self.shared.panel_url() {
             logx::info("UI", &format!("Opening management panel: {}", url));
@@ -334,22 +402,29 @@ impl AppState {
         }
     }
 
-    fn stop_session_internal(&mut self) {
-        if let Some(sess) = self.session.take() {
-            sess.stop();
+    fn stop_session_for(&mut self, conversation_id: &str) {
+        if let Some(rs) = self.sessions.remove(conversation_id) {
+            rs.handle.stop();
         }
-        self.ui_rx = None;
+        if self.sessions.is_empty() {
+            self.mic_level.store(0.0f32.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    fn stop_session_internal(&mut self) {
+        for (_, rs) in self.sessions.drain() {
+            rs.handle.stop();
+        }
         self.mic_level.store(0.0f32.to_bits(), Ordering::Relaxed);
     }
 
     fn on_submit(&mut self) {
         let text = self.read_edit_text();
-        if self.is_active() {
+        let cur_id = self.shared.current_conversation_id();
+        if let Some(rs) = self.sessions.get(&cur_id) {
             if !text.is_empty() {
-                if let Some(sess) = &self.session {
-                    sess.steer(text);
-                    self.clear_edit_text();
-                }
+                rs.handle.steer(text);
+                self.clear_edit_text();
             }
         } else {
             let prompt = if text.is_empty() {
@@ -456,43 +531,56 @@ impl AppState {
     }
 
     fn poll_events(&mut self) {
-        if self.shared.take_web_stop() && self.is_active() {
-            if let Some(session) = &self.session {
-                session.stop();
+        for stop_target in self.shared.take_web_stop_requests() {
+            match stop_target {
+                Some(cid) => {
+                    self.stop_session_for(&cid);
+                }
+                None => {
+                    self.stop_session_internal();
+                }
+            }
+            if self.sessions.is_empty() {
+                self.phase = UiPhase::Finished("Stopped".to_string());
+                self.dirty = true;
+            } else {
+                self.sync_pill_phase();
             }
         }
         for cmd in self.shared.take_web_commands() {
             let conversation_id = cmd.conversation_id;
             let text = cmd.text;
             let record = cmd.record;
-            let active_matches = self.shared.active_conversation_id.lock()
-                .map(|active| active.as_deref() == Some(conversation_id.as_str())).unwrap_or(false);
-            if self.is_active() && active_matches {
-                if let Some(session) = &self.session {
-                    if session.steer_with_record(text.clone(), record) {
-                        logx::info(
-                            "WEB",
-                            &format!(
-                                "Agent message sent to active session ({} chars, record={})",
-                                text.chars().count(),
-                                record
-                            ),
-                        );
-                    }
+            let auto_continue = cmd.auto_continue;
+            if let Some(rs) = self.sessions.get(&conversation_id) {
+                if rs
+                    .handle
+                    .steer_with_options(text.clone(), record, auto_continue)
+                {
+                    logx::info(
+                        "WEB",
+                        &format!(
+                            "Agent message sent to active session {} ({} chars, record={}, auto_continue={:?})",
+                            conversation_id,
+                            text.chars().count(),
+                            record,
+                            auto_continue
+                        ),
+                    );
                 }
             } else {
-                if self.is_active() {
-                    self.stop_session_internal();
-                }
                 if let Ok(mut active) = self.shared.active_conversation_id.lock() {
                     *active = Some(conversation_id.clone());
                 }
                 logx::info(
                     "WEB",
                     &format!(
-                        "Starting agent session from WebUI ({} chars, record={})",
+                        "Starting agent session {} from WebUI ({} chars, record={}, auto_continue={:?}, concurrent_total={})",
+                        conversation_id,
                         text.chars().count(),
-                        record
+                        record,
+                        auto_continue,
+                        self.sessions.len() + 1
                     ),
                 );
                 let history = self.shared.agent_history();
@@ -500,7 +588,8 @@ impl AppState {
                     .iter()
                     .filter(|item| item.conversation_id == conversation_id && item.role != "recording")
                     .collect();
-                let prior: Vec<String> = session_history.iter()
+                let prior: Vec<String> = session_history
+                    .iter()
                     .take(session_history.len().saturating_sub(1))
                     .rev()
                     .take(40)
@@ -521,63 +610,81 @@ impl AppState {
                 } else {
                     format!("Continue this same conversation and task. Treat the transcript below as the context of the current logical session.\n\n{}\n\nLatest user message: {}", prior.join("\n"), text)
                 };
-                self.start_session_with_record(prompt, if record { Some(true) } else { None });
+                self.start_session_for(
+                    conversation_id,
+                    prompt,
+                    if record { Some(true) } else { None },
+                    auto_continue,
+                );
             }
         }
-        let mut drained = Vec::new();
-        if let Some(rx) = &mut self.ui_rx {
-            while let Ok(ev) = rx.try_recv() {
-                drained.push(ev);
+
+        let mut drained: Vec<(String, UiEvent)> = Vec::new();
+        for (cid, rs) in &mut self.sessions {
+            while let Ok(ev) = rs.ui_rx.try_recv() {
+                drained.push((cid.clone(), ev));
             }
         }
-        for ev in drained {
+        let mut finished_ids: Vec<(String, UiPhase)> = Vec::new();
+        for (cid, ev) in drained {
             match ev {
                 UiEvent::Connecting(msg) => {
-                    self.phase = UiPhase::Connecting(msg);
-                    self.dirty = true;
+                    if let Some(rs) = self.sessions.get_mut(&cid) {
+                        rs.phase = UiPhase::Connecting(msg);
+                    }
+                    self.sync_pill_phase();
                 }
                 UiEvent::Live { status, session_id } => {
-                    self.shared.bind_pending_agent_messages(&session_id);
-                    self.phase = UiPhase::Live {
-                        status,
-                        action: String::new(),
-                        ai_message: String::new(),
-                        rtt_ms: 0.0,
-                    };
-                    self.dirty = true;
+                    self.shared.bind_pending_agent_messages_for(&cid, &session_id);
+                    if let Some(rs) = self.sessions.get_mut(&cid) {
+                        rs.phase = UiPhase::Live {
+                            status,
+                            action: String::new(),
+                            ai_message: String::new(),
+                            rtt_ms: 0.0,
+                        };
+                    }
+                    self.sync_pill_phase();
                 }
                 UiEvent::ActionUpdate(act) => {
-                    self.shared.push_agent_message("agent", format!("执行：{act}"));
-                    if let UiPhase::Live {
-                        action, ai_message, ..
-                    } = &mut self.phase
-                    {
-                        if !act.starts_with("move(") {
-                            ai_message.clear();
+                    self.shared
+                        .push_agent_message_for(&cid, "agent", format!("执行：{act}"));
+                    if let Some(rs) = self.sessions.get_mut(&cid) {
+                        if let UiPhase::Live {
+                            action, ai_message, ..
+                        } = &mut rs.phase
+                        {
+                            if !act.starts_with("move(") {
+                                ai_message.clear();
+                            }
+                            *action = act;
                         }
-                        *action = act;
-                        self.dirty = true;
                     }
+                    self.sync_pill_phase();
                 }
                 UiEvent::AutoContinue {
                     count,
                     text,
                     reason,
                 } => {
-                    self.shared.push_agent_message(
+                    self.shared.push_agent_message_for(
+                        &cid,
                         "auto",
                         format!("{}（自动继续 #{} · {}）", text, count, reason),
                     );
-                    if let UiPhase::Live { action, .. } = &mut self.phase {
-                        *action = format!("Auto-continue #{}", count);
-                        self.dirty = true;
+                    if let Some(rs) = self.sessions.get_mut(&cid) {
+                        if let UiPhase::Live { action, .. } = &mut rs.phase {
+                            *action = format!("Auto-continue #{}", count);
+                        }
                     }
+                    self.sync_pill_phase();
                 }
                 UiEvent::AiMessage(msg) => {
-                    self.shared.push_agent_message("agent", msg.clone());
-                    if let UiPhase::Live { ai_message, .. } = &mut self.phase {
-                        *ai_message = msg.clone();
-                        self.dirty = true;
+                    self.shared.push_agent_message_for(&cid, "agent", msg.clone());
+                    if let Some(rs) = self.sessions.get_mut(&cid) {
+                        if let UiPhase::Live { ai_message, .. } = &mut rs.phase {
+                            *ai_message = msg.clone();
+                        }
                     }
                     let t = msg.trim();
                     if !t.is_empty()
@@ -592,30 +699,41 @@ impl AppState {
                             self.context_notes.remove(0);
                         }
                     }
+                    self.sync_pill_phase();
                 }
                 UiEvent::Stats { rtt_ms: rtt, .. } => {
-                    if let UiPhase::Live { rtt_ms, .. } = &mut self.phase {
-                        *rtt_ms = rtt;
-                        self.dirty = true;
+                    if let Some(rs) = self.sessions.get_mut(&cid) {
+                        if let UiPhase::Live { rtt_ms, .. } = &mut rs.phase {
+                            *rtt_ms = rtt;
+                        }
                     }
+                    self.sync_pill_phase();
                 }
                 UiEvent::Finished(msg) => {
                     if !matches!(msg.as_str(), "" | "Done" | "Stopped" | "Disconnected" | "Cancelled") {
-                        self.shared.push_agent_message("system", msg.clone());
+                        self.shared.push_agent_message_for(&cid, "system", msg.clone());
                     }
-                    self.session = None;
-                    self.ui_rx = None;
-                    self.phase = UiPhase::Finished(msg);
-                    self.dirty = true;
+                    finished_ids.push((cid, UiPhase::Finished(msg)));
                 }
                 UiEvent::Error(msg) => {
                     self.shared
-                        .push_agent_message("system", format!("错误：{}", msg));
-                    self.session = None;
-                    self.ui_rx = None;
-                    self.phase = UiPhase::Error(msg);
-                    self.dirty = true;
+                        .push_agent_message_for(&cid, "system", format!("错误：{}", msg));
+                    finished_ids.push((cid, UiPhase::Error(msg)));
                 }
+            }
+        }
+        if !finished_ids.is_empty() {
+            let cur_id = self.shared.current_conversation_id();
+            for (cid, final_phase) in finished_ids {
+                self.sessions.remove(&cid);
+                if cid == cur_id || self.sessions.is_empty() {
+                    self.phase = final_phase;
+                }
+            }
+            if !self.sessions.is_empty() {
+                self.sync_pill_phase();
+            } else {
+                self.dirty = true;
             }
         }
     }
@@ -1310,7 +1428,7 @@ pub fn run_floating_ui(opts: UiOptions, shared: Arc<SharedAppState>) -> i32 {
         };
 
         let rt = match tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(4)
             .enable_all()
             .build()
         {
@@ -1364,8 +1482,7 @@ pub fn run_floating_ui(opts: UiOptions, shared: Arc<SharedAppState>) -> i32 {
             opts,
             shared,
             phase,
-            session: None,
-            ui_rx: None,
+            sessions: HashMap::new(),
             rt,
             hover: Hit::None,
             dragging: false,

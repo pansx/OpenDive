@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 
 use minhook::MinHook;
 use opendive_bg_ipc::{
-    SharedBgState, FLAG_FAKE_ACTIVE, FLAG_LOCK_CURSOR, FLAG_LOCK_KEYS, HOOK_BIT_CLIP_CURSOR,
-    HOOK_BIT_GET_ACTIVE_WINDOW, HOOK_BIT_GET_ASYNC_KEY_STATE, HOOK_BIT_GET_CLIP_CURSOR,
-    HOOK_BIT_GET_CURSOR_POS, HOOK_BIT_GET_FOCUS, HOOK_BIT_GET_FOREGROUND_WINDOW,
-    HOOK_BIT_GET_KEYBOARD_STATE, HOOK_BIT_GET_KEY_STATE, HOOK_BIT_GET_MESSAGE_POS,
-    HOOK_BIT_SET_CURSOR_POS,
+    decode_synthetic_raw_input, SharedBgState, FLAG_FAKE_ACTIVE, FLAG_LOCK_CURSOR, FLAG_LOCK_KEYS,
+    HOOK_BIT_CLIP_CURSOR, HOOK_BIT_GET_ACTIVE_WINDOW, HOOK_BIT_GET_ASYNC_KEY_STATE,
+    HOOK_BIT_GET_CLIP_CURSOR, HOOK_BIT_GET_CURSOR_POS, HOOK_BIT_GET_FOCUS,
+    HOOK_BIT_GET_FOREGROUND_WINDOW, HOOK_BIT_GET_KEYBOARD_STATE, HOOK_BIT_GET_KEY_STATE,
+    HOOK_BIT_GET_MESSAGE_POS, HOOK_BIT_GET_RAW_INPUT_DATA, HOOK_BIT_SET_CURSOR_POS,
 };
 use windows_sys::Win32::Foundation::{BOOL, HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
@@ -31,6 +31,40 @@ type FnGetMessagePos = unsafe extern "system" fn() -> u32;
 type FnGetAsyncKeyState = unsafe extern "system" fn(i32) -> i16;
 type FnGetKeyState = unsafe extern "system" fn(i32) -> i16;
 type FnGetKeyboardState = unsafe extern "system" fn(*mut u8) -> BOOL;
+type FnGetRawInputData = unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut u32, u32) -> u32;
+
+const RID_INPUT: u32 = 0x1000_0003;
+const RID_HEADER: u32 = 0x1000_0005;
+const RIM_TYPEKEYBOARD: u32 = 1;
+const RAWINPUT_HEADER_SIZE_X64: u32 = 24;
+const RAWINPUT_KEYBOARD_SIZE_X64: u32 = 40;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawInputHeaderAbi {
+    dw_type: u32,
+    dw_size: u32,
+    h_device: usize,
+    w_param: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawKeyboardAbi {
+    make_code: u16,
+    flags: u16,
+    reserved: u16,
+    vkey: u16,
+    message: u32,
+    extra_information: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawInputKeyboardAbi {
+    header: RawInputHeaderAbi,
+    keyboard: RawKeyboardAbi,
+}
 
 static ORIG_GET_FOREGROUND_WINDOW: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIG_GET_ACTIVE_WINDOW: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
@@ -43,6 +77,7 @@ static ORIG_GET_MESSAGE_POS: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIG_GET_ASYNC_KEY_STATE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIG_GET_KEY_STATE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIG_GET_KEYBOARD_STATE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static ORIG_GET_RAW_INPUT_DATA: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
 /// Tracks all installed MinHook target addresses for clean teardown.
 pub(crate) struct InstalledHooks {
@@ -143,6 +178,12 @@ pub(crate) fn install_all() -> (InstalledHooks, u32) {
             detour_get_keyboard_state as *const () as *mut c_void,
             &ORIG_GET_KEYBOARD_STATE,
             HOOK_BIT_GET_KEYBOARD_STATE,
+        ),
+        (
+            c"GetRawInputData",
+            detour_get_raw_input_data as *const () as *mut c_void,
+            &ORIG_GET_RAW_INPUT_DATA,
+            HOOK_BIT_GET_RAW_INPUT_DATA,
         ),
     ];
 
@@ -466,6 +507,78 @@ unsafe extern "system" fn detour_get_keyboard_state(lp_key_state: *mut u8) -> BO
         f(lp_key_state)
     } else {
         0
+    }
+}
+
+unsafe extern "system" fn detour_get_raw_input_data(
+    h_raw_input: *mut c_void,
+    ui_command: u32,
+    p_data: *mut c_void,
+    pcb_size: *mut u32,
+    cb_size_header: u32,
+) -> u32 {
+    let _guard = InFlightGuard::enter();
+    if let Some(slot_idx) = decode_synthetic_raw_input(h_raw_input as isize) {
+        if let Some(state) = active_state_for(FLAG_LOCK_KEYS) {
+            if pcb_size.is_null() || cb_size_header != RAWINPUT_HEADER_SIZE_X64 {
+                return u32::MAX;
+            }
+            let Some((vkey, make_code, flags, message)) = state.read_raw_key(slot_idx) else {
+                return u32::MAX;
+            };
+            let needed = match ui_command {
+                RID_HEADER => RAWINPUT_HEADER_SIZE_X64,
+                RID_INPUT => RAWINPUT_KEYBOARD_SIZE_X64,
+                _ => return u32::MAX,
+            };
+            if p_data.is_null() {
+                *pcb_size = needed;
+                return 0;
+            }
+            let cap = *pcb_size;
+            if cap < needed {
+                *pcb_size = needed;
+                return u32::MAX;
+            }
+            let header = RawInputHeaderAbi {
+                dw_type: RIM_TYPEKEYBOARD,
+                dw_size: RAWINPUT_KEYBOARD_SIZE_X64,
+                h_device: 0x0001_0001usize,
+                w_param: 0, // RIM_INPUT
+            };
+            if ui_command == RID_HEADER {
+                std::ptr::write_unaligned(p_data as *mut RawInputHeaderAbi, header);
+                *pcb_size = RAWINPUT_HEADER_SIZE_X64;
+                return RAWINPUT_HEADER_SIZE_X64;
+            }
+            let packet = RawInputKeyboardAbi {
+                header,
+                keyboard: RawKeyboardAbi {
+                    make_code,
+                    flags,
+                    reserved: 0,
+                    vkey,
+                    message,
+                    extra_information: 0,
+                },
+            };
+            std::ptr::write_unaligned(p_data as *mut RawInputKeyboardAbi, packet);
+            if cap > RAWINPUT_KEYBOARD_SIZE_X64 {
+                let extra = (cap - RAWINPUT_KEYBOARD_SIZE_X64).min(16) as usize;
+                std::ptr::write_bytes((p_data as *mut u8).add(RAWINPUT_KEYBOARD_SIZE_X64 as usize), 0, extra);
+            }
+            *pcb_size = RAWINPUT_KEYBOARD_SIZE_X64;
+            return RAWINPUT_KEYBOARD_SIZE_X64;
+        }
+        return u32::MAX;
+    }
+
+    let orig = ORIG_GET_RAW_INPUT_DATA.load(Ordering::Acquire);
+    if !orig.is_null() {
+        let f: FnGetRawInputData = std::mem::transmute(orig);
+        f(h_raw_input, ui_command, p_data, pcb_size, cb_size_header)
+    } else {
+        u32::MAX
     }
 }
 

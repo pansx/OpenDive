@@ -15,10 +15,9 @@ use crate::media::capture::CapturedFrame;
 use crate::net::signaling;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
@@ -256,20 +255,23 @@ pub struct WebCommand {
     pub conversation_id: String,
     pub text: String,
     pub record: bool,
+    pub auto_continue: Option<bool>,
 }
 
 pub struct SharedAppState {
     pub store: Mutex<AccountStore>,
     pub live: Mutex<LiveSessionStatus>,
+    pub live_sessions: Mutex<HashMap<String, LiveSessionStatus>>,
     pub panel_url: Mutex<Option<String>>,
     pub web_commands: Mutex<VecDeque<WebCommand>>,
     pub agent_chat: Mutex<VecDeque<AgentChatMessage>>,
     pub logical_session_id: Mutex<String>,
     pub active_conversation_id: Mutex<Option<String>>,
     pub agent_history_path: PathBuf,
-    pub web_stop_requested: AtomicBool,
+    pub web_stop_requests: Mutex<VecDeque<Option<String>>>,
     pub skill_dir: PathBuf,
     pub latest_frame: Arc<Mutex<Option<Arc<CapturedFrame>>>>,
+    pub latest_frames: Mutex<HashMap<String, Arc<Mutex<Option<Arc<CapturedFrame>>>>>>,
     pub ocr_pool: Arc<OcrWorkerPool>,
     pub target: Arc<TargetManager>,
     pub direct_input: Arc<DirectInputController>,
@@ -309,39 +311,91 @@ impl SharedAppState {
                 state: "Idle".to_string(),
                 ..Default::default()
             }),
+            live_sessions: Mutex::new(HashMap::new()),
             panel_url: Mutex::new(None),
             web_commands: Mutex::new(VecDeque::new()),
             agent_chat: Mutex::new(saved.into_iter().collect()),
             logical_session_id: Mutex::new(logical_session_id),
             active_conversation_id: Mutex::new(None),
             agent_history_path,
-            web_stop_requested: AtomicBool::new(false),
+            web_stop_requests: Mutex::new(VecDeque::new()),
             skill_dir,
             latest_frame: Arc::new(Mutex::new(None)),
+            latest_frames: Mutex::new(HashMap::new()),
             ocr_pool,
             target,
             direct_input,
         }
     }
 
-    pub fn enqueue_web_command(&self, text: String, record: bool) {
-        let conversation_id = self.logical_session_id.lock().map(|id| id.clone()).unwrap_or_default();
-        self.push_agent_message("user", text.clone());
+    pub fn current_conversation_id(&self) -> String {
+        self.logical_session_id
+            .lock()
+            .map(|id| id.clone())
+            .unwrap_or_else(|_| crate::core::target::DEFAULT_SESSION_KEY.to_string())
+    }
+
+    pub fn latest_frame_slot_for(
+        &self,
+        conversation_id: &str,
+    ) -> Arc<Mutex<Option<Arc<CapturedFrame>>>> {
+        let key = if conversation_id.trim().is_empty() {
+            self.current_conversation_id()
+        } else {
+            conversation_id.trim().to_string()
+        };
+        if let Ok(mut map) = self.latest_frames.lock() {
+            return map
+                .entry(key)
+                .or_insert_with(|| Arc::new(Mutex::new(None)))
+                .clone();
+        }
+        self.latest_frame.clone()
+    }
+
+    pub fn clear_latest_frame_for(&self, conversation_id: &str) {
+        let slot = self.latest_frame_slot_for(conversation_id);
+        if let Ok(mut g) = slot.lock() {
+            *g = None;
+        }
+        if conversation_id == self.current_conversation_id() {
+            if let Ok(mut g) = self.latest_frame.lock() {
+                *g = None;
+            }
+        }
+    }
+
+    pub fn enqueue_web_command_for(
+        &self,
+        conversation_id: Option<String>,
+        text: String,
+        record: bool,
+        auto_continue: Option<bool>,
+    ) -> String {
+        let cid = conversation_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.current_conversation_id());
+        self.push_agent_message_for(&cid, "user", text.clone());
         if let Ok(mut queue) = self.web_commands.lock() {
             queue.push_back(WebCommand {
-                conversation_id,
+                conversation_id: cid.clone(),
                 text,
                 record,
+                auto_continue,
             });
         }
+        cid
     }
 
     pub fn enqueue_web_command_with_skills(
         &self,
+        conversation_id: Option<String>,
         text: String,
         skills: &[String],
         record: bool,
-    ) -> (Vec<String>, usize) {
+        auto_continue: Option<bool>,
+    ) -> (String, Vec<String>, usize) {
         let mut prefix = String::new();
         let mut attached = Vec::new();
         for skill in skills.iter().take(12) {
@@ -386,8 +440,8 @@ impl SharedAppState {
                 ),
             );
         }
-        self.enqueue_web_command(prompt, record);
-        (attached, prompt_chars)
+        let cid = self.enqueue_web_command_for(conversation_id, prompt, record, auto_continue);
+        (cid, attached, prompt_chars)
     }
 
     pub fn list_skills(&self) -> Vec<String> {
@@ -423,15 +477,18 @@ impl SharedAppState {
         Some(slug.to_string())
     }
 
-    pub fn push_agent_message(&self, role: &str, text: String) {
-        let session_id = self.live.lock().ok().and_then(|live| live.session_id.clone());
-        let selected_id = self.logical_session_id.lock().map(|id| id.clone()).unwrap_or_default();
-        let conversation_id = if role == "user" {
-            selected_id
+    pub fn push_agent_message_for(&self, conversation_id: &str, role: &str, text: String) {
+        let cid = if conversation_id.trim().is_empty() {
+            self.current_conversation_id()
         } else {
-            self.active_conversation_id.lock().ok().and_then(|id| id.clone()).unwrap_or(selected_id)
+            conversation_id.trim().to_string()
         };
-        self.record_chat(role, text, conversation_id, session_id);
+        let session_id = self
+            .live_sessions
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&cid).and_then(|s| s.session_id.clone()));
+        self.record_chat(role, text, cid, session_id);
     }
 
     pub fn record_chat(&self, role: &str, text: String, conversation_id: String, session_id: Option<String>) {
@@ -459,9 +516,12 @@ impl SharedAppState {
         self.agent_chat.lock().map(|chat| chat.iter().cloned().collect()).unwrap_or_default()
     }
 
-    pub fn bind_pending_agent_messages(&self, session_id: &str) {
+    pub fn bind_pending_agent_messages_for(&self, conversation_id: &str, session_id: &str) {
         if let Ok(mut chat) = self.agent_chat.lock() {
             for item in chat.iter_mut().rev() {
+                if item.conversation_id != conversation_id {
+                    continue;
+                }
                 if item.role != "user" || item.session_id.is_some() {
                     break;
                 }
@@ -496,19 +556,45 @@ impl SharedAppState {
             .unwrap_or_default()
     }
 
-    pub fn set_recording_status(&self, active_dir: Option<String>) {
-        if let Ok(mut g) = self.live.lock() {
-            if let Some(dir) = active_dir {
+    pub fn set_recording_status_for(&self, conversation_id: &str, active_dir: Option<String>) {
+        if let Ok(mut map) = self.live_sessions.lock() {
+            let g = map
+                .entry(conversation_id.to_string())
+                .or_insert_with(|| LiveSessionStatus {
+                    state: "Idle".to_string(),
+                    ..Default::default()
+                });
+            if let Some(ref dir) = active_dir {
                 g.recording = true;
                 g.recording_dir = Some(dir.clone());
-                g.last_recording_dir = Some(dir);
+                g.last_recording_dir = Some(dir.clone());
             } else {
                 if let Some(prev) = g.recording_dir.take() {
                     g.last_recording_dir = Some(prev);
                 }
                 g.recording = false;
             }
+            if conversation_id == self.current_conversation_id() {
+                if let Ok(mut cur) = self.live.lock() {
+                    *cur = g.clone();
+                }
+            }
         }
+    }
+
+    pub fn active_recording_dir(&self) -> Option<String> {
+        let cur_id = self.current_conversation_id();
+        if let Ok(map) = self.live_sessions.lock() {
+            if let Some(dir) = map.get(&cur_id).and_then(|s| s.recording_dir.clone()) {
+                return Some(dir);
+            }
+            for s in map.values() {
+                if let Some(ref dir) = s.recording_dir {
+                    return Some(dir.clone());
+                }
+            }
+        }
+        self.live.lock().ok().and_then(|g| g.recording_dir.clone())
     }
 
     pub fn recordings_base_dir(&self, override_dir: Option<&str>) -> PathBuf {
@@ -529,15 +615,54 @@ impl SharedAppState {
     }
 
     pub fn request_web_stop(&self) {
-        self.web_stop_requested.store(true, Ordering::SeqCst);
+        self.request_web_stop_for(Some(self.current_conversation_id()));
     }
 
-    pub fn take_web_stop(&self) -> bool {
-        self.web_stop_requested.swap(false, Ordering::SeqCst)
+    pub fn request_web_stop_for(&self, conversation_id: Option<String>) {
+        if let Ok(mut q) = self.web_stop_requests.lock() {
+            q.push_back(conversation_id);
+        }
     }
 
-    pub fn set_live_status(&self, state: &str, acct: Option<String>, sid: Option<String>) {
-        if let Ok(mut g) = self.live.lock() {
+    pub fn take_web_stop_requests(&self) -> Vec<Option<String>> {
+        self.web_stop_requests
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn live_status_for(&self, conversation_id: &str) -> LiveSessionStatus {
+        self.live_sessions
+            .lock()
+            .ok()
+            .and_then(|map| map.get(conversation_id).cloned())
+            .unwrap_or_else(|| LiveSessionStatus {
+                state: "Idle".to_string(),
+                ..Default::default()
+            })
+    }
+
+    pub fn all_live_statuses(&self) -> HashMap<String, LiveSessionStatus> {
+        self.live_sessions
+            .lock()
+            .map(|map| map.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_live_status_for(
+        &self,
+        conversation_id: &str,
+        state: &str,
+        acct: Option<String>,
+        sid: Option<String>,
+    ) {
+        if let Ok(mut map) = self.live_sessions.lock() {
+            let g = map
+                .entry(conversation_id.to_string())
+                .or_insert_with(|| LiveSessionStatus {
+                    state: "Idle".to_string(),
+                    ..Default::default()
+                });
             g.state = state.to_string();
             if acct.is_some() {
                 g.active_account = acct;
@@ -545,19 +670,40 @@ impl SharedAppState {
             if sid.is_some() {
                 g.session_id = sid;
             }
-            if state == "Idle" || state == "Stopped" || state == "Done" {
+            if state == "Idle" || state == "Stopped" || state == "Done" || state == "Disconnected" {
                 g.rtt_ms = 0.0;
+            }
+            if conversation_id == self.current_conversation_id() {
+                if let Ok(mut cur) = self.live.lock() {
+                    *cur = g.clone();
+                }
             }
         }
     }
 
-    pub fn update_live_metrics(&self, rtt_ms: Option<f64>, action: Option<String>) {
-        if let Ok(mut g) = self.live.lock() {
+    pub fn update_live_metrics_for(
+        &self,
+        conversation_id: &str,
+        rtt_ms: Option<f64>,
+        action: Option<String>,
+    ) {
+        if let Ok(mut map) = self.live_sessions.lock() {
+            let g = map
+                .entry(conversation_id.to_string())
+                .or_insert_with(|| LiveSessionStatus {
+                    state: "Idle".to_string(),
+                    ..Default::default()
+                });
             if let Some(r) = rtt_ms {
                 g.rtt_ms = r;
             }
             if let Some(a) = action {
                 g.last_action = Some(a);
+            }
+            if conversation_id == self.current_conversation_id() {
+                if let Ok(mut cur) = self.live.lock() {
+                    *cur = g.clone();
+                }
             }
         }
     }

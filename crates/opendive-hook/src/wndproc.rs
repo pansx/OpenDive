@@ -4,12 +4,15 @@ use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicIsize, AtomicPtr, Ordering};
 
-use opendive_bg_ipc::{SharedBgState, FLAG_BLOCK_PHYS_MOUSE, FLAG_FAKE_ACTIVE};
+use opendive_bg_ipc::{
+    decode_synthetic_raw_input, SharedBgState, FLAG_BLOCK_PHYS_MOUSE, FLAG_FAKE_ACTIVE,
+    FLAG_LOCK_KEYS,
+};
 use windows_sys::Win32::Foundation::{GetLastError, SetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, GetWindowLongPtrW, IsWindow, SetWindowLongPtrW, GWLP_WNDPROC,
-    WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_KILLFOCUS, WM_MOUSEMOVE,
-    WM_NCDESTROY, WM_NCMOUSEMOVE, WNDPROC,
+    CallWindowProcW, DefWindowProcW, GetWindowLongPtrW, IsWindow, PostMessageW, SetWindowLongPtrW,
+    GWLP_WNDPROC, WA_ACTIVE, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CAPTURECHANGED,
+    WM_INPUT, WM_KILLFOCUS, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCMOUSEMOVE, WM_SETFOCUS, WNDPROC,
 };
 
 use crate::{active_state_for, InFlightGuard};
@@ -45,6 +48,14 @@ pub(crate) fn install(hwnd: HWND) -> bool {
 
     if prev != 0 && prev != hook_addr {
         ORIG_WNDPROC.store(prev, Ordering::Release);
+    }
+    // Wake up games that cached `is_focused = false` before hook injection without bringing them to foreground.
+    if active_state_for(FLAG_FAKE_ACTIVE).is_some() {
+        unsafe {
+            PostMessageW(hwnd, WM_ACTIVATEAPP, 1, 0);
+            PostMessageW(hwnd, WM_ACTIVATE, WA_ACTIVE as usize, 0);
+            PostMessageW(hwnd, WM_SETFOCUS, 0, 0);
+        }
     }
     true
 }
@@ -126,6 +137,16 @@ unsafe extern "system" fn hook_wndproc(
 
         if let Some(state) = active_state_for(FLAG_BLOCK_PHYS_MOUSE) {
             if should_suppress_mouse_move(state, msg, lparam) {
+                return 0;
+            }
+        }
+
+        // Allow OpenDive synthetic WM_INPUT keyboard events through; drop physical background
+        // RIDEV_INPUTSINK WM_INPUT so user typing in other apps never leaks into the bound window.
+        if msg == WM_INPUT && decode_synthetic_raw_input(lparam).is_none() {
+            if active_state_for(FLAG_LOCK_KEYS).is_some()
+                || active_state_for(FLAG_BLOCK_PHYS_MOUSE).is_some()
+            {
                 return 0;
             }
         }

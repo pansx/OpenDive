@@ -566,6 +566,7 @@ impl DirectInputController {
 
     pub fn exec_commands(
         &self,
+        conversation_id: &str,
         commands: &[Value],
         coord_space: &str,
         release_on_end: bool,
@@ -576,28 +577,43 @@ impl DirectInputController {
             .lock()
             .map_err(|_| "DirectInput lock poisoned".to_string())?;
         let want_screen = coord_space.eq_ignore_ascii_case("screen");
+        let want_client = coord_space.eq_ignore_ascii_case("client")
+            || coord_space.eq_ignore_ascii_case("real");
         let bound = if want_screen {
             None
         } else {
-            self.target.current()
+            self.target.current_for(conversation_id)
+        };
+
+        let _direct_lock = if bound.is_some() {
+            self.target.acquire_direct_lock(conversation_id)
+        } else {
+            None
         };
 
         if let Some(ref b) = bound {
             exec.set_target_hwnd(Some(b.hwnd as win32::HWND));
+            exec.set_bg_hook(self.target.current_hook_for(conversation_id));
             exec.screen_origin_x = 0;
             exec.screen_origin_y = 0;
             exec.screen_w = b.client_w.max(1);
             exec.screen_h = b.client_h.max(1);
-            exec.frame_w = DEFAULT_FRAME_W;
-            exec.frame_h = DEFAULT_FRAME_H;
+            if want_client {
+                exec.frame_w = exec.screen_w;
+                exec.frame_h = exec.screen_h;
+            } else {
+                exec.frame_w = DEFAULT_FRAME_W;
+                exec.frame_h = DEFAULT_FRAME_H;
+            }
         } else {
+            exec.set_bg_hook(None);
             exec.set_target_hwnd(None);
             let geo = capture::primary_monitor_geometry();
             exec.screen_origin_x = geo.origin_x;
             exec.screen_origin_y = geo.origin_y;
             exec.screen_w = geo.width.max(1);
             exec.screen_h = geo.height.max(1);
-            if want_screen {
+            if want_screen || want_client {
                 exec.frame_w = exec.screen_w;
                 exec.frame_h = exec.screen_h;
             } else {
@@ -630,6 +646,7 @@ impl DirectInputController {
         if release_on_end {
             exec.release_all();
         }
+        exec.set_bg_hook(None);
         let (sx, sy) = exec.frame_to_screen(exec.cur_x, exec.cur_y);
         let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
         Ok(json!({
@@ -646,12 +663,14 @@ impl DirectInputController {
         }))
     }
 
-    pub fn release_all(&self) -> Result<Value, String> {
+    pub fn release_all(&self, conversation_id: &str) -> Result<Value, String> {
         let mut exec = self
             .executor
             .lock()
             .map_err(|_| "DirectInput lock poisoned".to_string())?;
+        exec.set_bg_hook(self.target.current_hook_for(conversation_id));
         exec.release_all();
+        exec.set_bg_hook(None);
         Ok(json!({
             "released": true,
             "held_buttons": exec.held_button_names(),
@@ -659,12 +678,12 @@ impl DirectInputController {
         }))
     }
 
-    pub fn state(&self) -> Result<Value, String> {
+    pub fn state(&self, conversation_id: &str) -> Result<Value, String> {
         let mut exec = self
             .executor
             .lock()
             .map_err(|_| "DirectInput lock poisoned".to_string())?;
-        let bound = self.target.current();
+        let bound = self.target.current_for(conversation_id);
         if let Some(ref b) = bound {
             exec.set_target_hwnd(Some(b.hwnd as win32::HWND));
             exec.screen_origin_x = 0;
