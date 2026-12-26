@@ -10,6 +10,7 @@
 //! so the SSE body is parsed here.
 
 use crate::core::auth::CodexAuth;
+use crate::core::cpa_relay::{self, RemoteCpaConfig};
 use crate::core::logx;
 use crate::net::signaling::build_http_client;
 use serde_json::json;
@@ -27,26 +28,13 @@ NO = the message asks the human a question, requests missing information or cred
 reports a hard blocker/error needing human action, or the task is complete.\n\
 Reply with only YES or NO.";
 
-/// Returns `Some(true)` when the last assistant message looks like it should be continued,
-/// `Some(false)` when it clearly needs the human, and `None` when the check itself failed
-/// (network/API error) so the caller can fall back to plain idle timeouts.
-pub async fn should_auto_continue(
-    auth: &CodexAuth,
-    last_message: &str,
-    proxy_override: Option<&str>,
-) -> Option<bool> {
-    let trimmed = last_message.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
+fn build_classifier_payload(trimmed: &str) -> (String, serde_json::Value) {
     // Keep the prompt small: only the tail of the message matters for classification.
     let tail: String = {
         let chars: Vec<char> = trimmed.chars().collect();
         let start = chars.len().saturating_sub(600);
         chars[start..].iter().collect()
     };
-
     let payload = json!({
         "model": CLASSIFIER_MODEL,
         "store": false,
@@ -61,57 +49,10 @@ pub async fn should_auto_continue(
             }],
         }],
     });
+    (tail, payload)
+}
 
-    let client = match build_http_client(proxy_override, 5.0, 25, false) {
-        Ok(c) => c,
-        Err(e) => {
-            logx::warn("WATCHDOG", &format!("Classifier HTTP client failed: {}", e));
-            return None;
-        }
-    };
-
-    let mut req = client
-        .post(RESPONSES_URL)
-        .header("Content-Type", "application/json")
-        .header("Accept", "text/event-stream")
-        .header("User-Agent", "OpenDive/0.1 (Windows)")
-        .json(&payload);
-    req = req.header("Authorization", format!("Bearer {}", auth.access_token));
-    if let Some(ref acct) = auth.account_id {
-        req = req.header("ChatGPT-Account-ID", acct);
-    }
-
-    let resp = match req.send().await {
-        Ok(r) => r,
-        Err(e) => {
-            logx::warn("WATCHDOG", &format!("Classifier request failed: {}", e));
-            return None;
-        }
-    };
-
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        logx::warn(
-            "WATCHDOG",
-            &format!(
-                "Classifier HTTP {}: {}",
-                status.as_u16(),
-                body.chars().take(200).collect::<String>()
-            ),
-        );
-        return None;
-    }
-
-    // Parse the SSE body, accumulating streamed text deltas.
-    let body = match resp.text().await {
-        Ok(t) => t,
-        Err(e) => {
-            logx::warn("WATCHDOG", &format!("Classifier body read failed: {}", e));
-            return None;
-        }
-    };
-
+fn parse_sse_verdict(body: &str, tail: &str) -> Option<bool> {
     let mut answer = String::new();
     for line in body.lines() {
         let line = line.trim();
@@ -156,6 +97,101 @@ pub async fn should_auto_continue(
     } else {
         None
     }
+}
+
+/// Returns `Some(true)` when the last assistant message looks like it should be continued,
+/// `Some(false)` when it clearly needs the human, and `None` when the check itself failed
+/// (network/API error) so the caller can fall back to plain idle timeouts.
+pub async fn should_auto_continue(
+    auth: &CodexAuth,
+    last_message: &str,
+    proxy_override: Option<&str>,
+) -> Option<bool> {
+    let trimmed = last_message.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let (tail, payload) = build_classifier_payload(trimmed);
+
+    let client = match build_http_client(proxy_override, 5.0, 25, false) {
+        Ok(c) => c,
+        Err(e) => {
+            logx::warn("WATCHDOG", &format!("Classifier HTTP client failed: {}", e));
+            return None;
+        }
+    };
+
+    let mut req = client
+        .post(RESPONSES_URL)
+        .header("Content-Type", "application/json")
+        .header("Accept", "text/event-stream")
+        .header("User-Agent", "OpenDive/0.1 (Windows)")
+        .json(&payload);
+    req = req.header("Authorization", format!("Bearer {}", auth.access_token));
+    if let Some(ref acct) = auth.account_id {
+        req = req.header("ChatGPT-Account-ID", acct);
+    }
+
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            logx::warn("WATCHDOG", &format!("Classifier request failed: {}", e));
+            return None;
+        }
+    };
+
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        logx::warn(
+            "WATCHDOG",
+            &format!(
+                "Classifier HTTP {}: {}",
+                status.as_u16(),
+                body.chars().take(200).collect::<String>()
+            ),
+        );
+        return None;
+    }
+
+    let body = match resp.text().await {
+        Ok(t) => t,
+        Err(e) => {
+            logx::warn("WATCHDOG", &format!("Classifier body read failed: {}", e));
+            return None;
+        }
+    };
+
+    parse_sse_verdict(&body, &tail)
+}
+
+/// Remote CPA backend variant of `should_auto_continue`: sends the classification request
+/// through the configured remote CPA server so tokens never leave the backend.
+pub async fn should_auto_continue_remote(
+    remote: &RemoteCpaConfig,
+    last_message: &str,
+) -> Option<bool> {
+    let trimmed = last_message.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (tail, payload) = build_classifier_payload(trimmed);
+    let resp = match cpa_relay::remote_codex_responses_stream(remote, &payload, 25).await {
+        Ok(r) => r,
+        Err(e) => {
+            logx::warn("WATCHDOG", &format!("Remote CPA classifier failed: {}", e));
+            return None;
+        }
+    };
+    let body = match resp.text().await {
+        Ok(t) => t,
+        Err(e) => {
+            logx::warn("WATCHDOG", &format!("Remote CPA classifier body read failed: {}", e));
+            return None;
+        }
+    };
+    parse_sse_verdict(&body, &tail)
 }
 
 #[cfg(test)]

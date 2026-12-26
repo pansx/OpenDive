@@ -79,6 +79,7 @@ pub struct UiOptions {
     pub ui_screenshot: Option<String>,
     pub preview_error: Option<String>,
     pub open_panel_on_start: bool,
+    pub panel_bind: Option<String>,
     pub panel_port: Option<u16>,
     pub debug_mode: bool,
     pub debug_dir: Option<String>,
@@ -1440,11 +1441,15 @@ pub fn run_floating_ui(opts: UiOptions, shared: Arc<SharedAppState>) -> i32 {
         };
 
         let init_settings = shared.store.lock().unwrap().settings();
+        let panel_bind = opts
+            .panel_bind
+            .clone()
+            .unwrap_or_else(|| init_settings.panel_bind.clone());
         let panel_port = opts.panel_port.unwrap_or(init_settings.panel_port);
         let init_mic = !opts.force_no_mic && init_settings.enable_mic;
 
         if opts.smoke_ui_ms.is_none() {
-            match rt.block_on(web::start_panel_server(shared.clone(), panel_port)) {
+            match rt.block_on(web::start_panel_server(shared.clone(), &panel_bind, panel_port)) {
                 Ok(url) => {
                     if opts.open_panel_on_start {
                         web::open_in_browser(&url);

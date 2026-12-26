@@ -30,19 +30,25 @@ pub fn log_path() -> &'static str {
     LOG_PATH.get().map(|s| s.as_str()).unwrap_or("opendive.log")
 }
 
-fn redact(msg: &str) -> String {
-    if let Some(pos) = msg.find("Bearer ") {
-        let end = msg[pos + 7..]
-            .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
-            .map(|rel| pos + 7 + rel)
-            .unwrap_or(msg.len());
-        let mut out = String::with_capacity(msg.len());
-        out.push_str(&msg[..pos + 7]);
+fn redact_prefix(input: &str, prefix: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find(prefix) {
+        out.push_str(&rest[..pos + prefix.len()]);
+        let after = &rest[pos + prefix.len()..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}' | ']'))
+            .unwrap_or(after.len());
         out.push_str("[REDACTED]");
-        out.push_str(&msg[end..]);
-        return out;
+        rest = &after[end..];
     }
-    msg.to_string()
+    out.push_str(rest);
+    out
+}
+
+fn redact(msg: &str) -> String {
+    let step1 = redact_prefix(msg, "Bearer ");
+    redact_prefix(&step1, "odk_")
 }
 
 pub fn info(tag: &str, msg: &str) {

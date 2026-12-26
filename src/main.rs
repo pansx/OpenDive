@@ -30,7 +30,12 @@ struct CliArgs {
     headless: bool,
     panel: bool,
     panel_only: bool,
+    cpa_server: bool,
+    panel_bind: Option<String>,
     panel_port: Option<u16>,
+    cpa_api_key: Option<String>,
+    remote_cpa: Option<String>,
+    remote_cpa_key: Option<String>,
     prompt: String,
     model: Option<String>,
     reasoning: Option<String>,
@@ -59,6 +64,34 @@ fn parse_args() -> CliArgs {
             "--headless" => a.headless = true,
             "--panel" => a.panel = true,
             "--panel-only" => a.panel_only = true,
+            "--cpa-server" | "--backend-only" => {
+                a.cpa_server = true;
+                a.panel_only = true;
+            }
+            "--panel-bind" => {
+                if let Some(v) = args.get(i + 1) {
+                    a.panel_bind = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "--cpa-api-key" => {
+                if let Some(v) = args.get(i + 1) {
+                    a.cpa_api_key = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "--remote-cpa" => {
+                if let Some(v) = args.get(i + 1) {
+                    a.remote_cpa = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "--remote-cpa-key" => {
+                if let Some(v) = args.get(i + 1) {
+                    a.remote_cpa_key = Some(v.clone());
+                    i += 1;
+                }
+            }
             "--no-mic" => a.no_mic = true,
             "--debug" => a.debug_mode = true,
             "--debug-dir" => {
@@ -162,8 +195,13 @@ fn print_help() {
          \n\
          OPTIONS:\n\
            --panel                    Open local Web Management Panel in browser on launch\n\
-           --panel-only               Run only the local Web Management Panel (no floating pill)\n\
-           --panel-port <PORT>        Preferred local port for management panel (default: 17891)\n\
+           --panel-only               Run only the Web Management Panel / CPA backend (no floating pill)\n\
+           --cpa-server               Run headless CPA pool backend (implies --panel-only, binds 0.0.0.0)\n\
+           --panel-bind <ADDR>        Bind address for CPA/panel HTTP server (default: 0.0.0.0)\n\
+           --panel-port <PORT>        Preferred port for CPA/panel HTTP server (default: 17891)\n\
+           --cpa-api-key <KEY>        Override backend API key required by remote edge clients\n\
+           --remote-cpa <URL>         Connect edge frontend to remote CPA backend (e.g. https://3090.xxx.ts.net)\n\
+           --remote-cpa-key <KEY>     API key for the remote CPA backend\n\
            --headless                 Run without floating UI and print JSON summary\n\
            --prompt <TEXT>            Initial prompt/task instruction\n\
            --model <MODEL>            Override model name (default from panel settings: sd-fast)\n\
@@ -195,8 +233,9 @@ fn main() {
 
     // OpenDive injects synthetic input into the desktop. Windows UIPI drops those messages
     // when the target window belongs to a higher-integrity process (an elevated browser or
-    // game), so the process must run as administrator. Re-launch elevated when possible.
-    if !win32::is_elevated() {
+    // game), so the edge automation process must run as administrator.
+    // Pure CPA backend / panel-only mode does not require elevation.
+    if !args.panel_only && !args.cpa_server && !win32::is_elevated() {
         if win32::relaunch_elevated() {
             logx::info(
                 "ADMIN",
@@ -211,6 +250,20 @@ fn main() {
     }
 
     let shared = Arc::new(SharedAppState::load_or_init());
+    if args.panel_bind.is_some()
+        || args.cpa_api_key.is_some()
+        || args.remote_cpa.is_some()
+        || args.remote_cpa_key.is_some()
+    {
+        if let Ok(mut store) = shared.store.lock() {
+            store.apply_runtime_overrides(
+                args.panel_bind.clone(),
+                args.cpa_api_key.clone(),
+                args.remote_cpa.clone(),
+                args.remote_cpa_key.clone(),
+            );
+        }
+    }
 
     if args.panel_only {
         let code = run_panel_only(args, shared);
@@ -234,6 +287,7 @@ fn main() {
             ui_screenshot: args.ui_screenshot,
             preview_error: args.preview_error,
             open_panel_on_start: args.panel,
+            panel_bind: args.panel_bind,
             panel_port: args.panel_port,
             debug_mode: args.debug_mode,
             debug_dir: args.debug_dir,
@@ -255,14 +309,24 @@ fn run_panel_only(args: CliArgs, shared: Arc<SharedAppState>) -> i32 {
             return 1;
         }
     };
-    let port = args
-        .panel_port
-        .unwrap_or_else(|| shared.store.lock().unwrap().settings().panel_port);
+    let (bind_addr, port, key_preview) = {
+        let store = shared.store.lock().unwrap();
+        let st = store.settings();
+        let b = args
+            .panel_bind
+            .clone()
+            .unwrap_or_else(|| st.panel_bind.clone());
+        let p = args.panel_port.unwrap_or(st.panel_port);
+        let kp = core::accounts::mask_token(&st.cpa_api_key);
+        (b, p, kp)
+    };
     rt.block_on(async move {
-        match web::start_panel_server(shared, port).await {
+        match web::start_panel_server(shared, &bind_addr, port).await {
             Ok(url) => {
                 println!("PANEL_URL={}", url);
-                if args.panel {
+                println!("CPA_BIND={}:{}", bind_addr, port);
+                println!("CPA_API_KEY_PREVIEW={}", key_preview);
+                if args.panel && !args.cpa_server {
                     web::open_in_browser(&url);
                 }
                 if let Some(secs) = args.timeout_secs {

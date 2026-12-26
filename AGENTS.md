@@ -14,10 +14,11 @@
 
 - **HTTP 基地址**：`http://127.0.0.1:17891`（启动时若指定 `--panel-port <PORT>` 则使用对应端口）。
 - **低延迟 WebSocket 地址**：`ws://127.0.0.1:17891/ws`（已开启 `TCP_NODELAY`，适合高频取色、低延迟键鼠触发与事件订阅）。
-- **Host / Origin 校验**：
-  - 仅允许 `Host` 为 `127.0.0.1[:port]`、`localhost[:port]` 或 Tailscale `*.ts.net`；
+- **Host / Origin 与 Tailscale + API Key 鉴权**：
+  - Web 面板与本地控制 API 默认监听 `0.0.0.0:17891`（可用 `--panel-bind` 覆盖），放行 `127.0.0.1[:port]`、`localhost[:port]`、Tailscale MagicDNS `*.ts.net` 以及 Tailscale CGNAT/IPv6 网段（`100.64.0.0/10`、`fd7a:115c:a1e0::/48`），并强制校验 `Origin` 同源；
+  - 远端 CPA 中继端点（`/api/cpa/status`、`/api/cpa/skydive/offer`、`/api/cpa/codex/models`、`/api/cpa/codex/responses`）接受任意 Host，但**强制要求 `Authorization: Bearer <cpa_api_key>`（或 `X-API-Key`）鉴权**，明文 OAuth Token 永不离开 CPA 后端；
   - 命令行 / 脚本直接发起请求时 **不要伪造跨站 `Origin`**（省略 `Origin` 头即可通过）；
-  - **代理避坑**：若本机配置了全局 HTTP 代理（如 `127.0.0.1:7072`），请求本机面板时务必绕过代理（`curl --noproxy '*'`、PowerShell `-NoProxy`，或设置 `NO_PROXY=127.0.0.1,localhost`）。
+  - **代理避坑**：若本机配置了全局 HTTP 代理（如 `127.0.0.1:7072`），请求本机或 Tailscale 节点时务必绕过代理（`curl --noproxy '*'`、PowerShell `-NoProxy`，或设置 `NO_PROXY=127.0.0.1,localhost`；OpenDive 边缘前端连接远端 CPA 后端时已自动内置 `no_proxy`）。
 - **坐标系说明（`coord_space`）**：
   - `"frame"`（默认）：统一采用与 Skydive 直播画面一致的 **`1280 × 720`** 逻辑坐标（图色、OCR 返回的 `center` / `bbox` 与键鼠 `click` / `move` 坐标直接互通，无需换算）；
   - `"client"`（别名 `"real"`）：当会话绑定后台窗口时，直接使用目标窗口**客户区 1:1 真实像素坐标**（例如 `2560 × 1440`），适合交互测试沙盒与高精度点击；未绑定窗口时等价于物理屏坐标；
@@ -108,6 +109,19 @@ Content-Type: application/json
 | `GET /api/recordings/<name>/mp4` | 下载或 Range 流式读取 `recording.mp4` |
 | `POST /api/recordings/<name>/reveal` | 在 Windows 资源管理器中定位高亮该录像 |
 | `GET /api/logs` | 读取最近 120 行脱敏运行日志 |
+
+### 2.3.1 前后端 CPA 分离中继接口（Tailscale + API Key）
+
+边缘设备上的 OpenDive 负责本地会话存储、窗口绑定、WGC 抓帧、图色/OCR、后台键鼠与 WebRTC 媒体直连；远端服务器（如 3090）上的 OpenDive 作为 CPA 后端集中持有账号池并默认监听 `0.0.0.0:17891`：
+
+| 方法与路径 | 鉴权 | 用途 |
+| --- | --- | --- |
+| `GET /api/cpa/status` | `Bearer <cpa_api_key>` | 查询远端 CPA 号池健康摘要（账号总数、启用数、就绪数、冷却数、策略，不含 Token） |
+| `POST /api/cpa/skydive/offer` | `Bearer <cpa_api_key>` | 中继 Skydive SDP 握手：`{"prompt","offer_sdp","model","reasoning"}` → `{"sdp","session_id","account"}`（后端自动选号/刷新/429 切换） |
+| `GET /api/cpa/codex/models` | `Bearer <cpa_api_key>` | 通过后端 CPA 号池拉取可用 Codex 模型列表 |
+| `POST /api/cpa/codex/responses` | `Bearer <cpa_api_key>` | 流式透传 Codex Responses SSE（供边缘端自动继续分类器与 Skill 提取使用） |
+| `POST /api/cpa/test-remote` | 本地/Tailscale 面板 | 边缘端测试到指定 `{url, api_key}` 远端 CPA 后端的连通性与 RTT |
+| `POST /api/cpa/regenerate-key` | 本地/Tailscale 面板 | 重新生成本机 CPA 后端 `cpa_api_key`（`odk_...`） |
 
 ### 2.4 多会话并发、后台目标窗口绑定与按需锁定（Window Target & Lock API）
 

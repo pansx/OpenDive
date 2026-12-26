@@ -32,6 +32,9 @@ OpenDive 的核心能力在于**真正可用的纯后台窗口操作**：你可�
   - 选中窗口后进入 3 选项卡模式选择（前台全屏 / 零注入后台 / 完整 Hook 后台），即刻以浏览器可视区 **80% 等比缩放 + 8 FPS 零压缩 BMP** 展示实时画面，支持直接在画布上点击、拖拽、滚轮（自动换算为缩放前 1:1 真实坐标）以及全键盘透传验证，确认后立即解锁进入待命。
 - **外部 Agent 监督闭环（HTTP + 低延迟 WebSocket）**
   - 内置 `http://127.0.0.1:17891` 与 `ws://127.0.0.1:17891/ws` 接口，开放零拷贝取帧、单点/批量取色、区域找色、常驻 **PaddleOCR** 文字识别、全量后台/前台键鼠直调、实时轨迹订阅与插话纠偏（详见 [AGENTS.md](AGENTS.md)）。
+- **前后端 CPA 分离（Tailscale + API Key）**
+  - **后端（CPA 号池服务器）**：默认监听 `0.0.0.0:17891`（支持 `--cpa-server` 无头常驻且不弹 UAC），集中管理 CPA/Codex 账号池、OAuth 单点刷新与 429 冷却轮换，自动生成强随机 `cpa_api_key`（`odk_...`），明文 Token 永不离开服务器；
+  - **前端（边缘自动化设备）**：在设置页填入远端 CPA 后端的 Tailscale 地址（`https://3090.xxx.ts.net` 或 `http://100.x.y.z:17891`）与 API Key，即可 0 账号运行——本地独立保存会话历史、执行后台抓帧/图色/OCR/键鼠与录像，建连后 WebRTC 媒体流本地直连 OpenAI，零服务器视频带宽开销。
 - **开箱即用的多账号池、录像与 Token 控制**
   - 内置 CPA（`CLIProxyAPI`）/ Codex 多账号池（同邮箱多工作空间隔离、5h/7d 额度监控、OAuth 自动续期、`failover`/`round_robin`/`pinned` 轮换）、按会话开关「**自动继续**」（默认关闭，短任务省 Token）与一键 **录像模式**（自动封装 MP4 并在聊天内支持预览、下载与资源管理器定位）。
 
@@ -148,13 +151,46 @@ OpenDive 原生支持外部 AI Agent（Codex、Claude Code、Antigravity 或自�
 
 ---
 
+## 前后端分离部署（边缘自动化 + 远端 CPA 号池）
+
+如果你在服务器（例如 3090）上集中维护着 CPA / Codex 多账号池，希望在本地多台边缘设备上跑 OpenDive 自动化并共享服务器额度，只需通过 **Tailscale + API Key** 开启前后端分离：
+
+```text
+[边缘前端设备: OpenDive]                          [CPA 后端服务器 (如 3090): OpenDive]
+• 本地存储对话 Session & 录像                     • 默认监听 0.0.0.0:17891 (--cpa-server)
+• 本地绑定后台窗口 / WGC 抓帧 / Hook 键鼠          • 集中持有 CPA 号池与单点 OAuth 刷新
+• 本地执行图色 / PaddleOCR / WebRTC 媒体直连      • 强制 API Key 鉴权，明文 Token 永不离开
+        │                                                       │
+        ├── POST /api/cpa/skydive/offer (Tailscale + Bearer) ──▶┼── 选号 / 刷新 / 429 切换 -> chatgpt.com/realtime/sd
+        ◀── 返回 answer_sdp + session_id ───────────────────────┤
+        └── 本地 SkydiveRTC 直连 OpenAI WebRTC（零视频中转延迟）
+```
+
+### 快速配置步骤
+
+1. **后端服务器（3090）启动 CPA 服务**（默认监听 `0.0.0.0:17891`，自动生成持久化 API Key `odk_...`）：
+   ```powershell
+   # 无头常驻跑 CPA 后端（无需 UAC 提权，自动打印监听地址与 Key 摘要）
+   .\target\release\opendive.exe --cpa-server --panel-port 17891
+   ```
+   通过本地或 Tailscale 打开管理面板（`http://100.x.y.z:17891` 或 `https://3090.xxx.ts.net`），在 **「账号池」页面顶部** 直接查看并复制 **本机 CPA API Key**（首次没有时自动生成一次并持久化保存，重启不会变化）。
+2. **本地边缘设备连接远端 CPA 后端**：
+   - **WebUI 配置**：打开本地 OpenDive 面板 →「设置 → 边缘前端 · 远端 CPA 后端」，填入远端 Tailscale 地址与 API Key，点击 **「测试远端连接」** 验证通过后保存即可（留空即切回本机号池）；
+   - **或命令行直连**：
+     ```powershell
+     .\target\release\opendive.exe --panel --remote-cpa "http://100.x.y.z:17891" --remote-cpa-key "odk_你的密钥"
+     ```
+   - 边缘端会自动绕过本机 HTTP 代理（`no_proxy`）直连 Tailscale；所有会话记录、后台窗口绑定、图色/OCR、键鼠控制与录像均留在边缘设备本地。
+
+---
+
 ## 多账号池、额度监控与本地安全
 
 OpenDive 保留并增强了完整的 CPA / Codex 兼容多账号池与高可靠网络层（`rustls` + HTTP/2，自动适配系统代理 / 环境变量与直连回退）：
 
 - **灵活导入**：首次启动自动检测 `~/.codex/auth.json`；支持在 Web 面板导入 CPA 平铺 `codex-*.json`、官方 Codex 嵌套 `auth.json`、`agent_identity` 结构、JSON 数组 / NDJSON、多文件拖拽上传与本机一键扫描。
 - **多工作空间与额度监控**：以 `account_id` 为主去重键实现同邮箱多工作空间隔离；实时查询 **5 小时 / 7 天** 额度进度与重置倒计时；支持 OAuth 自动续期（含 `refresh_token` 轮换）与 `failover` / `round_robin` / `pinned` 三种调度策略（429 自动 15 分钟冷却切换）。
-- **本地安全设计**：严格监听 `127.0.0.1`，强制校验 `Host`（放行回环与 `*.ts.net`）和 `Origin` 防止 DNS Rebinding；前端 API 永不回显明文 Token；本地配置存储在 `%APPDATA%\OpenDive\`（可通过 `OPENDIVE_HOME` 自定义）。
+- **本地与 Tailscale 安全设计**：后端默认监听 `0.0.0.0`，Web 面板严格限制仅放行回环（`127.0.0.1` / `localhost`）与 Tailscale 网段（`*.ts.net` / `100.64.0.0/10` / `fd7a:115c:a1e0::/48`）并强制校验同源 `Origin` 防止 DNS Rebinding；所有 `/api/cpa/*` 中继接口强制校验 `Bearer <cpa_api_key>`，明文 Token 永不回显也不跨网传输；本地配置存储在 `%APPDATA%\OpenDive\`（可通过 `OPENDIVE_HOME` 自定义）。
 
 ---
 
@@ -259,8 +295,13 @@ cargo build --workspace --release
 
 ```text
 --panel                    启动时自动在浏览器打开内置 Web 管理面板
---panel-only               仅运行本地 Web 管理面板（不启动浮窗）
---panel-port <PORT>        指定本机监听端口（默认: 17891）
+--panel-only               仅运行 Web 管理面板 / CPA 后端（不启动浮窗）
+--cpa-server               无头常驻 CPA 账号池后端模式（默认监听 0.0.0.0，不弹 UAC）
+--panel-bind <ADDR>        指定 HTTP 监听地址（默认: 0.0.0.0）
+--panel-port <PORT>        指定监听端口（默认: 17891）
+--cpa-api-key <KEY>        覆盖本机 CPA 后端 API Key
+--remote-cpa <URL>         边缘前端连接的远端 CPA 后端地址（如 https://3090.xxx.ts.net）
+--remote-cpa-key <KEY>     连接远端 CPA 后端使用的 API Key
 --headless                 无浮窗模式运行并在结束时输出 JSON 统计摘要
 --prompt <TEXT>            初始任务指令
 --model <MODEL>            覆盖模型名称（默认读取面板配置）

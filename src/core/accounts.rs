@@ -39,12 +39,42 @@ pub struct AppSettings {
     pub proxy_override: Option<String>,
     pub auto_refresh: bool,
     pub panel_port: u16,
+    /// Bind address for the embedded CPA/panel HTTP server (default: "0.0.0.0").
+    pub panel_bind: String,
+    /// API key required by remote edge clients calling `/api/cpa/*` on this backend.
+    pub cpa_api_key: String,
+    /// Optional remote CPA backend base URL (e.g. `https://3090.xxx.ts.net` or `http://100.x.y.z:17891`).
+    /// When set, this OpenDive instance operates as an edge frontend using the remote CPA pool.
+    pub remote_cpa_url: Option<String>,
+    /// API key sent to the remote CPA backend via `Authorization: Bearer <key>`.
+    pub remote_cpa_api_key: Option<String>,
     pub debug_mode: bool,
     pub debug_dir: Option<String>,
     /// Auto-continue when the model goes idle mid-task (0 disables).
     pub idle_continue_secs: u64,
     /// Stop the session when it stays idle this long (0 disables).
     pub idle_stop_secs: u64,
+}
+
+impl AppSettings {
+    pub fn generate_cpa_api_key() -> String {
+        format!("odk_{}", Uuid::new_v4().simple())
+    }
+
+    pub fn remote_cpa_config(&self) -> Option<crate::core::cpa_relay::RemoteCpaConfig> {
+        let url = self
+            .remote_cpa_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let key = self
+            .remote_cpa_api_key
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        Some(crate::core::cpa_relay::RemoteCpaConfig::new(url, key))
+    }
 }
 
 impl Default for AppSettings {
@@ -59,6 +89,10 @@ impl Default for AppSettings {
             proxy_override: None,
             auto_refresh: true,
             panel_port: 17891,
+            panel_bind: "0.0.0.0".to_string(),
+            cpa_api_key: String::new(),
+            remote_cpa_url: None,
+            remote_cpa_api_key: None,
             debug_mode: false,
             debug_dir: None,
             idle_continue_secs: 15,
@@ -745,17 +779,38 @@ impl AccountStore {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
 
-        let settings: AppSettings = fs::read_to_string(&settings_path)
+        let mut settings: AppSettings = fs::read_to_string(&settings_path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
 
-        Self {
+        if settings.panel_bind.trim().is_empty() {
+            settings.panel_bind = "0.0.0.0".to_string();
+        }
+        let mut generated_key = false;
+        if settings.cpa_api_key.trim().is_empty() {
+            if let Ok(env_key) = std::env::var("OPENDIVE_CPA_API_KEY") {
+                let trimmed = env_key.trim();
+                if !trimmed.is_empty() {
+                    settings.cpa_api_key = trimmed.to_string();
+                }
+            }
+            if settings.cpa_api_key.trim().is_empty() {
+                settings.cpa_api_key = AppSettings::generate_cpa_api_key();
+                generated_key = true;
+            }
+        }
+
+        let store = Self {
             data_dir,
             accounts: persisted.accounts,
             rr_cursor: persisted.rr_cursor,
             settings,
+        };
+        if generated_key {
+            let _ = store.save_settings();
         }
+        store
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -764,6 +819,34 @@ impl AccountStore {
 
     pub fn settings(&self) -> AppSettings {
         self.settings.clone()
+    }
+
+    pub fn apply_runtime_overrides(
+        &mut self,
+        panel_bind: Option<String>,
+        cpa_api_key: Option<String>,
+        remote_cpa_url: Option<String>,
+        remote_cpa_api_key: Option<String>,
+    ) {
+        if let Some(b) = panel_bind.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            self.settings.panel_bind = b;
+        }
+        if let Some(k) = cpa_api_key.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            self.settings.cpa_api_key = k;
+        }
+        if let Some(u) = remote_cpa_url.map(|s| s.trim().trim_end_matches('/').to_string()) {
+            self.settings.remote_cpa_url = if u.is_empty() { None } else { Some(u) };
+        }
+        if let Some(rk) = remote_cpa_api_key.map(|s| s.trim().to_string()) {
+            self.settings.remote_cpa_api_key = if rk.is_empty() { None } else { Some(rk) };
+        }
+    }
+
+    pub fn regenerate_cpa_api_key(&mut self) -> Result<String, String> {
+        let key = AppSettings::generate_cpa_api_key();
+        self.settings.cpa_api_key = key.clone();
+        self.save_settings()?;
+        Ok(key)
     }
 
     pub fn update_settings(&mut self, mut next: AppSettings) -> Result<AppSettings, String> {
@@ -794,6 +877,22 @@ impl AccountStore {
         if next.panel_port == 0 {
             next.panel_port = self.settings.panel_port;
         }
+        next.panel_bind = next.panel_bind.trim().to_string();
+        if next.panel_bind.is_empty() {
+            next.panel_bind = "0.0.0.0".to_string();
+        }
+        next.cpa_api_key = next.cpa_api_key.trim().to_string();
+        if next.cpa_api_key.is_empty() {
+            next.cpa_api_key = self.settings.cpa_api_key.clone();
+        }
+        next.remote_cpa_url = next
+            .remote_cpa_url
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+        next.remote_cpa_api_key = next
+            .remote_cpa_api_key
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         if next.active_account_id.is_none() {
             next.active_account_id = self.settings.active_account_id.clone();
         }
@@ -1661,5 +1760,20 @@ mod tests {
         assert!(masked.ends_with("1234"));
         assert!(masked.contains('…'));
         assert!(!masked.contains("payload"));
+    }
+
+    #[test]
+    fn test_cpa_api_key_generated_once_and_persisted() {
+        let dir = std::env::temp_dir().join(format!("opendive_cpa_key_test_{}", Uuid::new_v4().simple()));
+        let store1 = AccountStore::load_from_dir(dir.clone());
+        let key1 = store1.settings().cpa_api_key;
+        assert!(key1.starts_with("odk_"));
+        assert_eq!(store1.settings().panel_bind, "0.0.0.0");
+
+        // Reloading from the same directory must keep the exact same API key.
+        let store2 = AccountStore::load_from_dir(dir.clone());
+        assert_eq!(store2.settings().cpa_api_key, key1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

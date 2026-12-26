@@ -5,6 +5,7 @@
 mod ws;
 
 use crate::core::accounts::{check_wham_usage, refresh_oauth_token, AppSettings, SharedAppState};
+use crate::core::cpa_relay::{self, RemoteCpaConfig};
 use crate::core::logx;
 use crate::core::target::{self, TargetBindMode};
 use crate::core::vision::{self, Point, Roi};
@@ -12,6 +13,7 @@ use crate::media::capture::encode_bgr24_png_bytes;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -21,23 +23,35 @@ const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 pub async fn start_panel_server(
     state: Arc<SharedAppState>,
+    bind_addr: &str,
     preferred_port: u16,
 ) -> Result<String, String> {
-    let listener = match TcpListener::bind(("127.0.0.1", preferred_port)).await {
+    let bind_host = if bind_addr.trim().is_empty() {
+        "0.0.0.0"
+    } else {
+        bind_addr.trim()
+    };
+    let listener = match TcpListener::bind((bind_host, preferred_port)).await {
         Ok(l) => l,
-        Err(_) => TcpListener::bind(("127.0.0.1", 0))
+        Err(_) => TcpListener::bind((bind_host, 0))
             .await
-            .map_err(|e| format!("Failed binding local management server: {}", e))?,
+            .map_err(|e| format!("Failed binding management/CPA server on {}: {}", bind_host, e))?,
     };
     let port = listener
         .local_addr()
         .map_err(|e| format!("Failed reading listener address: {}", e))?
         .port();
-    let url = format!("http://127.0.0.1:{}", port);
+    let local_url = format!("http://127.0.0.1:{}", port);
     if let Ok(mut g) = state.panel_url.lock() {
-        *g = Some(url.clone());
+        *g = Some(local_url.clone());
     }
-    logx::info("WEB", &format!("Management panel listening at {}", url));
+    logx::info(
+        "WEB",
+        &format!(
+            "Management & CPA server listening at http://{}:{} (local {})",
+            bind_host, port, local_url
+        ),
+    );
 
     let state_loop = state.clone();
     tokio::spawn(async move {
@@ -57,7 +71,7 @@ pub async fn start_panel_server(
         }
     });
 
-    Ok(url)
+    Ok(local_url)
 }
 
 pub fn open_in_browser(url: &str) {
@@ -75,6 +89,8 @@ struct HttpRequest {
     query: String,
     host: Option<String>,
     origin: Option<String>,
+    authorization: Option<String>,
+    x_api_key: Option<String>,
     range: Option<String>,
     upgrade: Option<String>,
     sec_websocket_key: Option<String>,
@@ -118,6 +134,8 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, ()> {
     let mut content_len = 0usize;
     let mut host = None;
     let mut origin = None;
+    let mut authorization = None;
+    let mut x_api_key = None;
     let mut range = None;
     let mut upgrade = None;
     let mut sec_websocket_key = None;
@@ -129,6 +147,8 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, ()> {
                 "content-length" => content_len = val.parse::<usize>().unwrap_or(0),
                 "host" => host = Some(val.to_string()),
                 "origin" => origin = Some(val.to_string()),
+                "authorization" => authorization = Some(val.to_string()),
+                "x-api-key" => x_api_key = Some(val.to_string()),
                 "range" => range = Some(val.to_string()),
                 "upgrade" => upgrade = Some(val.to_string()),
                 "sec-websocket-key" => sec_websocket_key = Some(val.to_string()),
@@ -164,6 +184,8 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, ()> {
         query,
         host,
         origin,
+        authorization,
+        x_api_key,
         range,
         upgrade,
         sec_websocket_key,
@@ -175,23 +197,116 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
+fn split_host_and_port(host: &str) -> Option<&str> {
+    if let Some(rest) = host.strip_prefix('[') {
+        let (ip, after) = rest.split_once(']')?;
+        if after.is_empty() {
+            return Some(ip);
+        }
+        let port = after.strip_prefix(':')?;
+        return port.parse::<u16>().ok().map(|_| ip);
+    }
+    match host.split_once(':') {
+        Some((name, port)) if port.parse::<u16>().is_ok() => Some(name),
+        Some(_) => None,
+        None => Some(host),
+    }
+}
+
+fn is_tailscale_ip(name: &str) -> bool {
+    match name.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => {
+            let o = v4.octets();
+            // Tailscale CGNAT range: 100.64.0.0/10 (100.64.0.0 - 100.127.255.255)
+            o[0] == 100 && (64..=127).contains(&o[1])
+        }
+        Ok(IpAddr::V6(v6)) => {
+            let s = v6.segments();
+            // Tailscale IPv6 ULA prefix: fd7a:115c:a1e0::/48
+            s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
+        }
+        Err(_) => false,
+    }
+}
+
+fn is_loopback_host(name: &str) -> bool {
+    if name.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match name.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4 == Ipv4Addr::LOCALHOST,
+        Ok(IpAddr::V6(v6)) => v6 == Ipv6Addr::LOCALHOST,
+        Err(_) => false,
+    }
+}
+
+fn origin_matches_host(host: &str, origin: Option<&str>, allow_http: bool, allow_https: bool) -> bool {
+    match origin {
+        None => true,
+        Some(value) => {
+            (allow_http && value.eq_ignore_ascii_case(&format!("http://{host}")))
+                || (allow_https && value.eq_ignore_ascii_case(&format!("https://{host}")))
+        }
+    }
+}
+
 fn allowed_panel_request(host: Option<&str>, origin: Option<&str>) -> bool {
     let Some(host) = host else { return false };
-    let name = match host.split_once(':') {
-        Some((name, port)) if port.parse::<u16>().is_ok() => name,
-        Some(_) => return false,
-        None => host,
-    };
-    let scheme = if name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost") {
-        "http"
-    } else if name.to_ascii_lowercase().ends_with(".ts.net")
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-    {
-        "https"
-    } else {
+    let Some(name) = split_host_and_port(host) else {
         return false;
     };
-    origin.is_none_or(|value| value.eq_ignore_ascii_case(&format!("{scheme}://{host}")))
+    if is_loopback_host(name) {
+        return origin_matches_host(host, origin, true, false);
+    }
+    let is_ts_dns = name.to_ascii_lowercase().ends_with(".ts.net")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'));
+    if is_ts_dns || is_tailscale_ip(name) {
+        return origin_matches_host(host, origin, true, true);
+    }
+    false
+}
+
+fn extract_api_key(req: &HttpRequest) -> Option<&str> {
+    if let Some(ref auth) = req.authorization {
+        let trimmed = auth.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("Bearer ")
+            .or_else(|| trimmed.strip_prefix("bearer "))
+        {
+            let k = rest.trim();
+            if !k.is_empty() {
+                return Some(k);
+            }
+        }
+    }
+    req.x_api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn has_valid_cpa_api_key(req: &HttpRequest, state: &SharedAppState) -> bool {
+    let Some(provided) = extract_api_key(req) else {
+        return false;
+    };
+    let expected = state
+        .store
+        .lock()
+        .map(|s| s.settings().cpa_api_key)
+        .unwrap_or_default();
+    cpa_relay::constant_time_eq(provided, expected.trim())
+}
+
+fn is_cpa_relay_endpoint(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/cpa/status"
+            | "/api/cpa/skydive/offer"
+            | "/api/cpa/codex/models"
+            | "/api/cpa/codex/responses"
+    )
 }
 
 #[cfg(test)]
@@ -202,11 +317,18 @@ mod origin_tests {
     fn panel_origin_must_match_host() {
         let valid = |host, origin| allowed_panel_request(Some(host), Some(origin));
         assert!(valid("localhost:17891", "http://localhost:17891"));
+        assert!(valid("127.0.0.1:17891", "http://127.0.0.1:17891"));
         assert!(valid("pc.example.ts.net", "https://pc.example.ts.net"));
+        assert!(valid("pc.example.ts.net:17891", "http://pc.example.ts.net:17891"));
+        assert!(valid("100.64.0.10:17891", "http://100.64.0.10:17891"));
+        assert!(valid("100.127.255.1:17891", "https://100.127.255.1:17891"));
+        assert!(allowed_panel_request(Some("100.88.12.3:17891"), None));
         assert!(!valid("pc.example.ts.net", "https://other.example.ts.net"));
         assert!(!valid("127.0.0.1:17891", "https://pc.example.ts.net"));
         assert!(!valid("localhost:17891", "http://localhost:3000"));
         assert!(!allowed_panel_request(Some("example.com"), None));
+        assert!(!allowed_panel_request(Some("100.63.0.1:17891"), None));
+        assert!(!allowed_panel_request(Some("100.128.0.1:17891"), None));
     }
 }
 
@@ -255,10 +377,15 @@ async fn write_response(
 async fn write_json(stream: &mut TcpStream, status: u16, value: &Value) {
     let reason = match status {
         200 => "OK",
+        202 => "Accepted",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
         _ => "OK",
     };
     let bytes = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
@@ -331,17 +458,66 @@ fn default_skill_model() -> String {
     "gpt-6.3-astra".to_string()
 }
 
+#[derive(Deserialize)]
+struct CpaOfferPayload {
+    #[serde(default)]
+    prompt: String,
+    offer_sdp: String,
+    #[serde(default = "default_cpa_model")]
+    model: String,
+    #[serde(default = "default_cpa_reasoning")]
+    reasoning: String,
+}
+
+fn default_cpa_model() -> String {
+    "sd-fast".to_string()
+}
+
+fn default_cpa_reasoning() -> String {
+    "low".to_string()
+}
+
+#[derive(Deserialize, Default)]
+struct TestRemoteCpaPayload {
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
 async fn handle_connection(mut stream: TcpStream, state: Arc<SharedAppState>) -> Result<(), ()> {
     let req = read_http_request(&mut stream).await?;
 
-    if !allowed_panel_request(req.host.as_deref(), req.origin.as_deref()) {
-        write_json(
-            &mut stream,
-            403,
-            &json!({ "error": "Forbidden host/origin" }),
-        )
-        .await;
-        return Ok(());
+    if is_cpa_relay_endpoint(&req.path) {
+        // CPA relay endpoints accept any host (Tailscale / LAN) when authenticated by API key,
+        // while still blocking cross-site browser origins.
+        if let Some(host) = req.host.as_deref() {
+            if !origin_matches_host(host, req.origin.as_deref(), true, true) {
+                write_json(&mut stream, 403, &json!({ "error": "Forbidden cross-origin request" }))
+                    .await;
+                return Ok(());
+            }
+        }
+        if !has_valid_cpa_api_key(&req, &state) {
+            write_json(
+                &mut stream,
+                401,
+                &json!({ "error": "Invalid or missing CPA API key (Authorization: Bearer <key>)" }),
+            )
+            .await;
+            return Ok(());
+        }
+    } else {
+        let key_bypass = req.origin.is_none() && has_valid_cpa_api_key(&req, &state);
+        if !key_bypass && !allowed_panel_request(req.host.as_deref(), req.origin.as_deref()) {
+            write_json(
+                &mut stream,
+                403,
+                &json!({ "error": "Forbidden host/origin" }),
+            )
+            .await;
+            return Ok(());
+        }
     }
 
     if req.method == "GET" && req.path == "/ws" {
@@ -668,9 +844,145 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedAppState>) ->
             )
             .await;
         }
+        // ===== CPA Backend Relay Endpoints (API-Key Authenticated, Token Stays on Backend) =====
+        ("GET", "/api/cpa/status") => {
+            let v = cpa_relay::server_cpa_status(&state);
+            write_json(&mut stream, 200, &v).await;
+        }
+        ("POST", "/api/cpa/skydive/offer") => {
+            match serde_json::from_slice::<CpaOfferPayload>(&req.body) {
+                Ok(p) if !p.offer_sdp.trim().is_empty() => {
+                    match cpa_relay::server_exchange_offer_with_pool(
+                        &state,
+                        &p.prompt,
+                        &p.offer_sdp,
+                        &p.model,
+                        &p.reasoning,
+                    )
+                    .await
+                    {
+                        Ok((ans, account)) => {
+                            write_json(
+                                &mut stream,
+                                200,
+                                &json!({
+                                    "sdp": ans.sdp,
+                                    "session_id": ans.session_id,
+                                    "account": account,
+                                }),
+                            )
+                            .await;
+                        }
+                        Err((code, msg)) => {
+                            write_json(&mut stream, code, &json!({ "error": msg })).await;
+                        }
+                    }
+                }
+                Ok(_) => {
+                    write_json(&mut stream, 400, &json!({ "error": "Missing offer_sdp" })).await;
+                }
+                Err(e) => {
+                    write_json(
+                        &mut stream,
+                        400,
+                        &json!({ "error": format!("Invalid CPA offer payload: {}", e) }),
+                    )
+                    .await;
+                }
+            }
+        }
+        ("GET", "/api/cpa/codex/models") => {
+            match cpa_relay::server_list_codex_models_with_pool(&state).await {
+                Ok(models) => write_json(&mut stream, 200, &json!({ "models": models })).await,
+                Err((code, msg)) => write_json(&mut stream, code, &json!({ "error": msg })).await,
+            }
+        }
+        ("POST", "/api/cpa/codex/responses") => {
+            match serde_json::from_slice::<Value>(&req.body) {
+                Ok(payload) => {
+                    match cpa_relay::server_codex_responses_with_pool(&state, &payload, 120).await {
+                        Ok((mut upstream, _account)) => {
+                            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store, no-transform\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
+                            if stream.write_all(head.as_bytes()).await.is_ok() {
+                                while let Ok(Some(chunk)) = upstream.chunk().await {
+                                    if stream.write_all(&chunk).await.is_err() {
+                                        break;
+                                    }
+                                    let _ = stream.flush().await;
+                                }
+                            }
+                        }
+                        Err((code, msg)) => {
+                            write_json(&mut stream, code, &json!({ "error": msg })).await;
+                        }
+                    }
+                }
+                Err(e) => {
+                    write_json(
+                        &mut stream,
+                        400,
+                        &json!({ "error": format!("Invalid Codex responses JSON: {}", e) }),
+                    )
+                    .await;
+                }
+            }
+        }
+        ("POST", "/api/cpa/test-remote") => {
+            let p = serde_json::from_slice::<TestRemoteCpaPayload>(&req.body).unwrap_or_default();
+            let cfg_opt = {
+                let st = state.store.lock().unwrap().settings();
+                let url = p
+                    .url
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or(st.remote_cpa_url);
+                let key = p
+                    .api_key
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or(st.remote_cpa_api_key)
+                    .unwrap_or_default();
+                url.map(|u| RemoteCpaConfig::new(&u, key))
+            };
+            match cfg_opt {
+                Some(cfg) => match cpa_relay::remote_cpa_status(&cfg).await {
+                    Ok(status_val) => write_json(&mut stream, 200, &status_val).await,
+                    Err(e) => write_json(&mut stream, 502, &json!({ "ok": false, "error": e })).await,
+                },
+                None => {
+                    write_json(
+                        &mut stream,
+                        400,
+                        &json!({ "ok": false, "error": "请先填写远端 CPA 后端地址" }),
+                    )
+                    .await;
+                }
+            }
+        }
+        ("POST", "/api/cpa/regenerate-key") => {
+            let res = state.store.lock().unwrap().regenerate_cpa_api_key();
+            match res {
+                Ok(key) => {
+                    let settings = state.store.lock().unwrap().settings();
+                    write_json(
+                        &mut stream,
+                        200,
+                        &json!({ "cpa_api_key": key, "settings": settings }),
+                    )
+                    .await;
+                }
+                Err(e) => write_json(&mut stream, 500, &json!({ "error": e })).await,
+            }
+        }
         ("GET", "/api/overview") => {
             let payload = {
                 let store = state.store.lock().unwrap();
+                let settings = store.settings();
+                let cpa_mode = if settings.remote_cpa_config().is_some() {
+                    "remote"
+                } else {
+                    "local"
+                };
                 let current = state.current_conversation_id();
                 let live = state.live_status_for(&current);
                 let live_sessions = state.all_live_statuses();
@@ -679,13 +991,15 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedAppState>) ->
                 let session_targets = state.target.all_statuses_json();
                 json!({
                     "panel_url": panel_url,
+                    "panel_bind": settings.panel_bind,
+                    "cpa_mode": cpa_mode,
                     "data_dir": store.data_dir().to_string_lossy(),
                     "conversation_id": current,
                     "live": live,
                     "live_sessions": live_sessions,
                     "target": target_status,
                     "session_targets": session_targets,
-                    "settings": store.settings(),
+                    "settings": settings,
                     "accounts": store.list_public(),
                 })
             };
@@ -1806,34 +2120,14 @@ async fn serve_recording_mp4(
     let _ = stream.flush().await;
 }
 
-fn active_codex_auth(state: &Arc<SharedAppState>) -> Result<(crate::core::auth::CodexAuth, Option<String>), String> {
-    let store = state.store.lock().map_err(|_| "Account store unavailable".to_string())?;
-    let id = store.effective_active_id().ok_or_else(|| "账号池没有可用账号".to_string())?;
-    let account = store.get_account(&id).ok_or_else(|| "当前账号不存在".to_string())?;
-    if !account.enabled {
-        return Err("当前默认账号已停用".to_string());
-    }
-    Ok((account.to_codex_auth(), store.settings().proxy_override))
-}
-
 async fn list_codex_models(state: &Arc<SharedAppState>) -> Result<Vec<String>, String> {
-    let (auth, proxy) = active_codex_auth(state)?;
-    let client = crate::net::signaling::build_http_client(proxy.as_deref(), 10.0, 30, false)
-        .map_err(|error| format!("API client error: {}", error))?;
-    let response = client.get("https://chatgpt.com/backend-api/codex/models?client_version=0.177.4")
-        .header("Authorization", format!("Bearer {}", auth.access_token))
-        .header("User-Agent", "OpenDive/0.1 (Windows)")
-        .header("Accept", "application/json")
-        .header("ChatGPT-Account-ID", auth.account_id.as_deref().unwrap_or(""))
-        .send().await.map_err(|error| format!("Model list request failed: {}", error))?;
-    let status = response.status();
-    let body = response.text().await.unwrap_or_default();
-    if !status.is_success() {
-        return Err(format!("Codex model list returned HTTP {}: {}", status.as_u16(), body.chars().take(500).collect::<String>()));
+    let remote = state.store.lock().unwrap().settings().remote_cpa_config();
+    if let Some(cfg) = remote {
+        return cpa_relay::remote_list_codex_models(&cfg).await;
     }
-    let value: Value = serde_json::from_str(&body).map_err(|error| format!("Invalid model list response: {}", error))?;
-    let models = value.get("models").and_then(Value::as_array).ok_or_else(|| "Codex model list is missing models".to_string())?;
-    Ok(models.iter().filter_map(|model| model.get("slug").and_then(Value::as_str).map(str::to_string)).collect())
+    cpa_relay::server_list_codex_models_with_pool(state)
+        .await
+        .map_err(|(_, msg)| msg)
 }
 
 async fn send_event(stream: &mut TcpStream, data: Value) {
@@ -1841,14 +2135,12 @@ async fn send_event(stream: &mut TcpStream, data: Value) {
 }
 
 async fn extract_skill_direct(state: &Arc<SharedAppState>, model: &str, conversation_id: &str, stream: &mut TcpStream) -> Result<(String, String), String> {
-    const URL: &str = "https://chatgpt.com/backend-api/codex/responses";
     let messages: Vec<_> = state.agent_history().into_iter()
         .filter(|message| message.conversation_id == conversation_id && message.role != "recording")
         .collect();
     if messages.is_empty() {
         return Err("当前 session 还没有对话内容".to_string());
     }
-    let (auth, proxy) = active_codex_auth(state)?;
     let transcript = messages.iter().rev().take(80).collect::<Vec<_>>().into_iter().rev()
         .map(|message| {
             let speaker = match message.role.as_str() {
@@ -1871,25 +2163,16 @@ async fn extract_skill_direct(state: &Arc<SharedAppState>, model: &str, conversa
             "content": [{"type": "input_text", "text": format!("Session transcript:\n{}", transcript)}]
         }]
     });
-    let client = crate::net::signaling::build_http_client(proxy.as_deref(), 10.0, 120, false)
-        .map_err(|error| format!("API client error: {}", error))?;
-    let mut request = client.post(URL)
-        .header("Authorization", format!("Bearer {}", auth.access_token))
-        .header("Accept", "text/event-stream")
-        .header("User-Agent", "OpenDive/0.1 (Windows)")
-        .json(&payload);
-    if let Some(account_id) = auth.account_id.as_deref() {
-        request = request.header("ChatGPT-Account-ID", account_id);
-    }
-    let response = request.send().await.map_err(|error| format!("Skill API request failed: {}", error))?;
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        let detail = body.chars().take(700).collect::<String>();
-        return Err(format!("{} API returned HTTP {}: {}", model, status.as_u16(), detail));
-    }
+    let remote = state.store.lock().unwrap().settings().remote_cpa_config();
+    let mut response = if let Some(cfg) = remote {
+        cpa_relay::remote_codex_responses_stream(&cfg, &payload, 120).await?
+    } else {
+        cpa_relay::server_codex_responses_with_pool(state, &payload, 120)
+            .await
+            .map_err(|(_, msg)| format!("{} API error: {}", model, msg))?
+            .0
+    };
     send_event(stream, json!({"type":"ready"})).await;
-    let mut response = response;
     let mut pending = Vec::new();
     let mut output = String::new();
     let mut completed = false;

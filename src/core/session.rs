@@ -277,16 +277,26 @@ pub async fn run_session(
     emit(UiEvent::Connecting("Loading account pool…".to_string()));
     shared_state.set_live_status_for(&conv_id, "Connecting", None, None);
 
-    // Pull candidate accounts from the managed pool, or fall back to ~/.codex/auth.json
-    let (candidates, auto_refresh, proxy_override): (Vec<StoredAccount>, bool, Option<String>) = {
+    // Pull remote CPA config or candidate accounts from the local pool (or ~/.codex/auth.json)
+    let (remote_cpa, candidates, auto_refresh, proxy_override): (
+        Option<crate::core::cpa_relay::RemoteCpaConfig>,
+        Vec<StoredAccount>,
+        bool,
+        Option<String>,
+    ) = {
         let mut store = shared_state.store.lock().unwrap();
         let settings = store.settings();
-        let list = store.select_candidates();
+        let remote = settings.remote_cpa_config();
+        let list = if remote.is_some() {
+            Vec::new()
+        } else {
+            store.select_candidates()
+        };
         let px = cfg.proxy_override.clone().or(settings.proxy_override);
-        (list, settings.auto_refresh, px)
+        (remote, list, settings.auto_refresh, px)
     };
 
-    let fallback_auth = if candidates.is_empty() {
+    let fallback_auth = if remote_cpa.is_none() && candidates.is_empty() {
         match auth::load_codex_auth() {
             Ok(a) => {
                 if a.is_expiring_soon(30) {
@@ -508,9 +518,32 @@ pub async fn run_session(
         );
     }
 
-    // Signaling with automatic OAuth refresh & multi-account failover.
+    // Signaling via remote CPA backend OR local multi-account pool with automatic OAuth refresh & failover.
     // The auth that actually won is kept for the idle watchdog's classifier calls.
-    let (answer, active_acct_label, active_auth) = if let Some(fb) = fallback_auth {
+    let (answer, active_acct_label, active_auth) = if let Some(ref remote) = remote_cpa {
+        let host = remote.display_host();
+        emit(UiEvent::Connecting(format!("Connecting via CPA ({})…", host)));
+        shared_state.set_live_status_for(&conv_id, "Connecting", Some(format!("remote:{}", host)), None);
+        match crate::core::cpa_relay::remote_exchange_offer(
+            remote,
+            &bootstrap_prompt,
+            &offer_sdp,
+            &cfg.model,
+            &cfg.reasoning,
+        )
+        .await
+        {
+            Ok((ans, label)) => (ans, label, None),
+            Err(e) => {
+                let msg = e.message().to_string();
+                logx::error("CPA", &msg);
+                emit(UiEvent::Error(msg.clone()));
+                shared_state.set_live_status_for(&conv_id, "Error", None, None);
+                summary.error = Some(msg);
+                return summary;
+            }
+        }
+    } else if let Some(fb) = fallback_auth {
         emit(UiEvent::Connecting("Connecting to Skydive…".to_string()));
         match signaling::exchange_offer(
             &fb,
@@ -1177,6 +1210,8 @@ pub async fn run_session(
                     let silent_stall = last_msg.trim().is_empty();
                     let verdict = if silent_stall {
                         Some(true)
+                    } else if let Some(ref remote) = remote_cpa {
+                        crate::net::classifier::should_auto_continue_remote(remote, &last_msg).await
                     } else {
                         match watchdog_auth.as_ref() {
                             Some(a) => {
