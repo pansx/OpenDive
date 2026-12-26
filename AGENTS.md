@@ -10,6 +10,41 @@
 
 ---
 
+## 0. 双运行模式速选（常驻 Skydive 监督 vs 纯前端脚本 CLI）
+
+OpenDive 支持两种互补运行方式（同时已打包为标准 Agent Skill：[skills/opendive/SKILL.md](skills/opendive/SKILL.md)）：
+
+1. **常驻 Skydive 监督模式（HTTP + WebSocket）**：正常启动 `opendive.exe`（浮窗在 Skydive 执行中会自动收起为极简「停止 + ×」小胶囊，鼠标移到停止按钮上才展开），外部 Agent 通过本地 `HTTP` / `WS` 控制多会话并发、实时插话纠偏、录像、图色与键鼠补刀。
+2. **纯前端图色与键鼠脚本 CLI 模式（无浮窗、无输入框、执行完即退出）**：
+   - 不弹出浮窗、不启动 Web 服务、不连 Skydive、不消耗 OpenAI 额度，日志输出至 `stderr`，**`stdout` 输出 100% 纯净 JSON**，执行完自动释放所有按键与后台 Hook 并立即退出（`0` 成功 / `1` 失败）；
+   - 支持单条指令 JSON 对象或 **JSON 数组连续复杂脚本**（支持 `windows.list`、`target.bind/unbind`、`vision.frame/pixel/find_color/ocr`、`input.exec` 或顶层 `type` 简写、`sleep`、`wait_color`、`wait_ocr`、`click_color`、`click_ocr`、`$last.center.x` / `$steps.0.center.y` 变量引用、`optional: true` 与 `repeat`）：
+
+```powershell
+# 单条指令：列出窗口 / 后台截图 / 传图 GPU PaddleOCR (默认 medium) / 按键（执行完立刻关闭）
+.\opendive.exe --cli '{"op":"windows.list"}'
+.\opendive.exe --window-title "sora_2nd.exe" --cli '{"op":"vision.frame","save_path":"frame.png"}'
+.\opendive.exe --ocr "C:\path\to\image.png" --gpu --ocr-model medium
+.\opendive.exe --window-title "sora_2nd.exe" --mode native_hook --cli '{"type":"hold","key":"f","ms":100}'
+
+# 连续复杂脚本：传入 JSON 数组文件（或 --script - 从 stdin 读取）
+.\opendive.exe --script-file script.json
+```
+
+JSON 数组复杂脚本示例（`script.json`）：
+```json
+[
+  { "op": "target.bind", "title": "sora_2nd.exe", "mode": "auto" },
+  { "type": "hold", "key": "f", "ms": 100 },
+  { "op": "wait_ocr", "contains": "购买", "timeout_ms": 4000, "interval_ms": 250 },
+  { "type": "click", "x": "$last.center.x", "y": "$last.center.y" },
+  { "op": "sleep", "ms": 300 },
+  { "op": "click_ocr", "contains": "黄玉之盾", "timeout_ms": 3000, "optional": true },
+  { "op": "vision.frame", "save_path": "after_buy.png" }
+]
+```
+
+---
+
 ## 1. 服务地址与访问约束
 
 - **HTTP 基地址**：`http://127.0.0.1:17891`（启动时若指定 `--panel-port <PORT>` 则使用对应端口）。
@@ -261,16 +296,21 @@ POST /api/vision/ocr
 ```json
 {
   "conversation_id": "可选",
+  "image_path": "可选：直接传入本地图片路径（PNG/JPG/BMP），传则无需截屏",
+  "image_base64": "可选：直接传入 Base64 图片字节",
   "roi": { "x": 0, "y": 0, "w": 1280, "h": 720 },
   "lang": "ch",
+  "model": "medium",
+  "use_gpu": true,
   "min_score": 0.5,
   "contains": "黄玉之盾",
   "fresh": false,
   "coord_space": "frame"
 }
 ```
-- 后端自动懒加载并复用一个**常驻 PaddleOCR Python 子进程**（首调用加载模型需数秒，后续调用约 100–300ms）；可通过环境变量 `OPENDIVE_PYTHON` 指定 Python 解释器。
-- 若传入 `roi`，返回的 `box`、`bbox`、`center` 会**自动还原为全帧坐标**，可直接拿 `center.x / center.y` 调用键鼠点击。
+- 后端自动优先发现本机支持 **CUDA GPU + PaddleOCR ≥ 3.7（PP-OCRv6）** 的 Python 环境（按 `GPU+v6 > GPU+旧版 > CPU+v6 > 其他` 排序，也可通过 `OPENDIVE_PYTHON` 指定解释器）；`model` 支持 PP-OCRv6 的 `"tiny"` / `"small"` / **`"medium"`（默认，`PP-OCRv6_medium_det` + `PP-OCRv6_medium_rec`）**，旧版 PaddleOCR 自动平滑回退 v5/v4，`use_gpu` 省略时自动启用 GPU；
+- 传入 `image_path` 或 `image_base64` 时直接对传入图片进行 OCR（支持中文路径与 `roi` 裁剪），返回 `device`（`"gpu"` / `"cpu"`）、`model`（`"medium"` 等）、`items` 与 `full_text`；
+- 若传入 `roi`，返回的 `box`、`bbox`、`center` 会**自动还原为全帧/原图坐标**，可直接拿 `center.x / center.y` 调用键鼠点击。
 - 响应示例：
   ```json
   {

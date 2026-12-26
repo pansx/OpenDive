@@ -437,6 +437,7 @@ extern "system" {
     pub fn KillTimer(hWnd: HWND, uIDEvent: usize) -> BOOL;
     pub fn GetWindowTextW(hWnd: HWND, lpString: *mut u16, nMaxCount: i32) -> i32;
     pub fn SetWindowTextW(hWnd: HWND, lpString: *const u16) -> BOOL;
+    pub fn GetFocus() -> HWND;
     pub fn SetFocus(hWnd: HWND) -> HWND;
     pub fn SetForegroundWindow(hWnd: HWND) -> BOOL;
     pub fn SetCapture(hWnd: HWND) -> HWND;

@@ -18,6 +18,7 @@ mod ui;
 mod web;
 
 use core::accounts::SharedAppState;
+use core::cli_script::{self, CliScriptOptions};
 use core::logx;
 use core::session::{self, SessionConfig, UiEvent};
 use platform::win32;
@@ -36,6 +37,18 @@ struct CliArgs {
     cpa_api_key: Option<String>,
     remote_cpa: Option<String>,
     remote_cpa_key: Option<String>,
+    cli_script: Option<String>,
+    cli_script_file: Option<String>,
+    cli_ocr_image: Option<String>,
+    cli_ocr_model: Option<String>,
+    cli_ocr_lang: Option<String>,
+    cli_ocr_contains: Option<String>,
+    cli_ocr_roi: Option<String>,
+    cli_use_gpu: Option<bool>,
+    cli_hwnd: Option<String>,
+    cli_mode: Option<String>,
+    cli_coord_space: Option<String>,
+    cli_keep_going: bool,
     prompt: String,
     model: Option<String>,
     reasoning: Option<String>,
@@ -92,6 +105,69 @@ fn parse_args() -> CliArgs {
                     i += 1;
                 }
             }
+            "--cli" | "--script" => {
+                if let Some(v) = args.get(i + 1) {
+                    a.cli_script = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "--script-file" => {
+                if let Some(v) = args.get(i + 1) {
+                    a.cli_script_file = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "--ocr" => {
+                if let Some(v) = args.get(i + 1) {
+                    a.cli_ocr_image = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "--ocr-model" => {
+                if let Some(v) = args.get(i + 1) {
+                    a.cli_ocr_model = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "--lang" => {
+                if let Some(v) = args.get(i + 1) {
+                    a.cli_ocr_lang = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "--contains" => {
+                if let Some(v) = args.get(i + 1) {
+                    a.cli_ocr_contains = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "--roi" => {
+                if let Some(v) = args.get(i + 1) {
+                    a.cli_ocr_roi = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "--gpu" => a.cli_use_gpu = Some(true),
+            "--cpu" => a.cli_use_gpu = Some(false),
+            "--hwnd" => {
+                if let Some(v) = args.get(i + 1) {
+                    a.cli_hwnd = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "--mode" => {
+                if let Some(v) = args.get(i + 1) {
+                    a.cli_mode = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "--coord-space" => {
+                if let Some(v) = args.get(i + 1) {
+                    a.cli_coord_space = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "--keep-going" => a.cli_keep_going = true,
             "--no-mic" => a.no_mic = true,
             "--debug" => a.debug_mode = true,
             "--debug-dir" => {
@@ -202,6 +278,19 @@ fn print_help() {
            --cpa-api-key <KEY>        Override backend API key required by remote edge clients\n\
            --remote-cpa <URL>         Connect edge frontend to remote CPA backend (e.g. https://3090.xxx.ts.net)\n\
            --remote-cpa-key <KEY>     API key for the remote CPA backend\n\
+           --cli <JSON|->             Pure vision/input CLI script mode (no UI, no Skydive, exits after run; '-' reads stdin)\n\
+           --script <JSON|->          Alias for --cli (accepts a single JSON object or a JSON array of steps)\n\
+           --script-file <PATH>       Read CLI script JSON object/array from file and exit after execution\n\
+           --ocr <IMAGE_PATH>         One-shot GPU PaddleOCR (PP-OCRv6_medium default) on an image file and exit\n\
+           --ocr-model <TIER>         PP-OCRv6 model tier: tiny | small | medium (default: medium)\n\
+           --gpu / --cpu              Force GPU or CPU for PaddleOCR (default: auto GPU)\n\
+           --lang <LANG>              OCR language for --ocr (default: ch)\n\
+           --contains <TEXT>          Filter OCR items by substring for --ocr\n\
+           --roi <x,y,w,h>            Optional crop ROI for --ocr\n\
+           --hwnd <HWND>              Pre-bind target HWND (decimal or 0x...) for CLI script mode\n\
+           --mode <MODE>              Target bind mode for CLI script: auto | native_hook | wgc_msg | desktop\n\
+           --coord-space <SPACE>      Default coord_space for CLI script: frame | client | screen (default: frame)\n\
+           --keep-going               Continue running remaining steps in CLI script even if one step fails\n\
            --headless                 Run without floating UI and print JSON summary\n\
            --prompt <TEXT>            Initial prompt/task instruction\n\
            --model <MODEL>            Override model name (default from panel settings: sd-fast)\n\
@@ -231,11 +320,19 @@ fn main() {
 
     logx::init(args.log_path.as_deref());
 
+    let is_cli_script = args.cli_script.is_some()
+        || args.cli_script_file.is_some()
+        || args.cli_ocr_image.is_some();
+    if is_cli_script {
+        // Keep stdout 100% pure JSON for external agents & automation scripts.
+        logx::set_log_to_stderr(true);
+    }
+
     // OpenDive injects synthetic input into the desktop. Windows UIPI drops those messages
     // when the target window belongs to a higher-integrity process (an elevated browser or
     // game), so the edge automation process must run as administrator.
-    // Pure CPA backend / panel-only mode does not require elevation.
-    if !args.panel_only && !args.cpa_server && !win32::is_elevated() {
+    // Pure CPA backend / panel-only / CLI script modes skip UAC relaunch so pipes stay intact.
+    if !args.panel_only && !args.cpa_server && !is_cli_script && !win32::is_elevated() {
         if win32::relaunch_elevated() {
             logx::info(
                 "ADMIN",
@@ -250,6 +347,53 @@ fn main() {
     }
 
     let shared = Arc::new(SharedAppState::load_or_init());
+
+    if is_cli_script {
+        win32::enable_dpi_awareness();
+        let script_json = if let Some(ref img_path) = args.cli_ocr_image {
+            let mut obj = serde_json::json!({
+                "op": "vision.ocr",
+                "image_path": img_path,
+                "model": args.cli_ocr_model.as_deref().unwrap_or("medium"),
+                "lang": args.cli_ocr_lang.as_deref().unwrap_or("ch"),
+            });
+            if let Some(m) = obj.as_object_mut() {
+                if let Some(g) = args.cli_use_gpu {
+                    m.insert("use_gpu".to_string(), serde_json::json!(g));
+                }
+                if let Some(ref c) = args.cli_ocr_contains {
+                    m.insert("contains".to_string(), serde_json::json!(c));
+                }
+                if let Some(ref r) = args.cli_ocr_roi {
+                    let nums: Vec<i32> = r.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+                    if nums.len() == 4 {
+                        m.insert(
+                            "roi".to_string(),
+                            serde_json::json!({ "x": nums[0], "y": nums[1], "w": nums[2], "h": nums[3] }),
+                        );
+                    }
+                }
+            }
+            Some(obj.to_string())
+        } else {
+            args.cli_script
+        };
+        let code = cli_script::run_cli_script(
+            CliScriptOptions {
+                script_json,
+                script_file: args.cli_script_file,
+                window_title: args.window_title,
+                hwnd: args.cli_hwnd,
+                bind_mode: args.cli_mode.unwrap_or_else(|| "auto".to_string()),
+                default_coord_space: args
+                    .cli_coord_space
+                    .unwrap_or_else(|| "frame".to_string()),
+                keep_going: args.cli_keep_going,
+            },
+            shared,
+        );
+        std::process::exit(code);
+    }
     if args.panel_bind.is_some()
         || args.cpa_api_key.is_some()
         || args.remote_cpa.is_some()

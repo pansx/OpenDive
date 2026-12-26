@@ -1451,7 +1451,7 @@ async fn exec_vision_frame_binary(
     .map_err(|e| (500u16, format!("Frame task failed: {}", e)))?
 }
 
-pub(super) async fn exec_vision_frame(
+pub(crate) async fn exec_vision_frame(
     state: &Arc<SharedAppState>,
     params: &Value,
 ) -> Result<Value, (u16, String)> {
@@ -1535,7 +1535,7 @@ pub(super) async fn exec_vision_frame(
     .map_err(|e| (500u16, format!("Frame task failed: {}", e)))?
 }
 
-pub(super) async fn exec_vision_pixel(
+pub(crate) async fn exec_vision_pixel(
     state: &Arc<SharedAppState>,
     params: &Value,
 ) -> Result<Value, (u16, String)> {
@@ -1604,7 +1604,7 @@ pub(super) async fn exec_vision_pixel(
     .map_err(|e| (500u16, format!("Pixel task failed: {}", e)))?
 }
 
-pub(super) async fn exec_vision_find_color(
+pub(crate) async fn exec_vision_find_color(
     state: &Arc<SharedAppState>,
     params: &Value,
 ) -> Result<Value, (u16, String)> {
@@ -1666,7 +1666,7 @@ pub(super) async fn exec_vision_find_color(
     .map_err(|e| (500u16, format!("Find color task failed: {}", e)))?
 }
 
-pub(super) async fn exec_vision_ocr(
+pub(crate) async fn exec_vision_ocr(
     state: &Arc<SharedAppState>,
     params: &Value,
 ) -> Result<Value, (u16, String)> {
@@ -1699,8 +1699,65 @@ pub(super) async fn exec_vision_ocr(
         .get("engine")
         .and_then(Value::as_str)
         .map(str::to_string);
+    let use_gpu = params
+        .get("use_gpu")
+        .or_else(|| params.get("gpu"))
+        .and_then(Value::as_bool);
+    let ocr_model = params
+        .get("ocr_model")
+        .or_else(|| params.get("model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| Some("medium".to_string()));
+    let image_path = params
+        .get("image_path")
+        .or_else(|| params.get("png_path"))
+        .or_else(|| params.get("path"))
+        .or_else(|| params.get("file"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let image_base64 = params
+        .get("image_base64")
+        .or_else(|| params.get("png_base64"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     tokio::task::spawn_blocking(move || {
+        if image_path.is_some() || image_base64.is_some() {
+            let mut out = ocr_pool
+                .run_ocr_image(
+                    image_path.as_deref(),
+                    image_base64.as_deref(),
+                    roi,
+                    &lang,
+                    min_score,
+                    contains.as_deref(),
+                    engine.as_deref(),
+                    use_gpu,
+                    ocr_model.as_deref(),
+                )
+                .map_err(|e| (502u16, e))?;
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert(
+                    "source".to_string(),
+                    json!(if image_path.is_some() { "image_file" } else { "image_base64" }),
+                );
+                if let Some(ref p) = image_path {
+                    obj.insert("image_path".to_string(), json!(p));
+                }
+                if let Some(r) = roi {
+                    obj.insert("roi".to_string(), json!(r));
+                }
+            }
+            return Ok(out);
+        }
+
         let frame = vision::acquire_frame(&latest, bound_hwnd, fresh, &coord_space, None, None)
             .map_err(|e| (500u16, e))?;
         let (bgr, rect, stride) = if let Some(r) = roi {
@@ -1729,6 +1786,8 @@ pub(super) async fn exec_vision_ocr(
                 min_score,
                 contains.as_deref(),
                 engine.as_deref(),
+                use_gpu,
+                ocr_model.as_deref(),
             )
             .map_err(|e| (502u16, e))?;
         if let Some(obj) = out.as_object_mut() {
@@ -1746,7 +1805,7 @@ pub(super) async fn exec_vision_ocr(
     .map_err(|e| (500u16, format!("OCR task failed: {}", e)))?
 }
 
-pub(super) async fn exec_input_commands(
+pub(crate) async fn exec_input_commands(
     state: &Arc<SharedAppState>,
     params: &Value,
 ) -> Result<Value, (u16, String)> {
@@ -1786,7 +1845,7 @@ pub(super) async fn exec_input_commands(
     .map_err(|e| (500u16, format!("Input exec task failed: {}", e)))?
 }
 
-pub(super) async fn exec_input_release(
+pub(crate) async fn exec_input_release(
     state: &Arc<SharedAppState>,
     params: &Value,
 ) -> Result<Value, (u16, String)> {
@@ -1797,7 +1856,7 @@ pub(super) async fn exec_input_release(
         .map_err(|e| (500u16, format!("Input release task failed: {}", e)))?
 }
 
-pub(super) async fn exec_input_state(
+pub(crate) async fn exec_input_state(
     state: &Arc<SharedAppState>,
     params: &Value,
 ) -> Result<Value, (u16, String)> {
@@ -1808,14 +1867,14 @@ pub(super) async fn exec_input_state(
         .map_err(|e| (500u16, format!("Input state task failed: {}", e)))?
 }
 
-pub(super) async fn exec_windows_list() -> Result<Value, (u16, String)> {
+pub(crate) async fn exec_windows_list() -> Result<Value, (u16, String)> {
     let windows = tokio::task::spawn_blocking(target::list_top_level_windows)
         .await
         .map_err(|e| (500u16, format!("Window enumeration failed: {}", e)))?;
     Ok(json!({ "windows": windows }))
 }
 
-pub(super) fn exec_target_status(
+pub(crate) fn exec_target_status(
     state: &Arc<SharedAppState>,
     conversation_id: Option<&str>,
 ) -> Value {
@@ -1844,7 +1903,7 @@ fn parse_hwnd_value(v: &Value) -> Option<usize> {
     None
 }
 
-pub(super) async fn exec_target_bind(
+pub(crate) async fn exec_target_bind(
     state: &Arc<SharedAppState>,
     params: &Value,
 ) -> Result<Value, (u16, String)> {
@@ -1910,7 +1969,7 @@ pub(super) async fn exec_target_bind(
     .map_err(|e| (500u16, format!("Target bind task failed: {}", e)))?
 }
 
-pub(super) fn exec_target_lock(state: &Arc<SharedAppState>, params: &Value) -> Value {
+pub(crate) fn exec_target_lock(state: &Arc<SharedAppState>, params: &Value) -> Value {
     let cid = resolve_conv_id(state, params);
     let locked = params
         .get("locked")
@@ -1919,7 +1978,7 @@ pub(super) fn exec_target_lock(state: &Arc<SharedAppState>, params: &Value) -> V
     state.target.set_preview_lock_for(&cid, locked)
 }
 
-pub(super) fn exec_target_unbind(state: &Arc<SharedAppState>, params: &Value) -> Value {
+pub(crate) fn exec_target_unbind(state: &Arc<SharedAppState>, params: &Value) -> Value {
     let cid = resolve_conv_id(state, params);
     state.target.unbind_for(&cid);
     state.clear_latest_frame_for(&cid);

@@ -1,6 +1,7 @@
 pub mod accounts;
 pub mod auth;
 pub mod autocontinue;
+pub mod cli_script;
 pub mod cpa_relay;
 pub mod logx;
 pub mod proxy;

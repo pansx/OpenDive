@@ -1,10 +1,16 @@
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static LOG_FILE: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
 static LOG_PATH: OnceLock<String> = OnceLock::new();
+static LOG_TO_STDERR: AtomicBool = AtomicBool::new(false);
+
+pub fn set_log_to_stderr(enabled: bool) {
+    LOG_TO_STDERR.store(enabled, Ordering::Relaxed);
+}
 
 pub fn init(path: Option<&str>) {
     let resolved = path
@@ -76,7 +82,11 @@ fn emit(level: &str, tag: &str, msg: &str) {
         "[{:02}:{:02}:{:02} UTC] [{}] [{}] {}",
         h, m, s, level, tag, clean
     );
-    let _ = writeln!(std::io::stdout(), "{}", line);
+    if LOG_TO_STDERR.load(Ordering::Relaxed) {
+        let _ = writeln!(std::io::stderr(), "{}", line);
+    } else {
+        let _ = writeln!(std::io::stdout(), "{}", line);
+    }
     if let Some(lock) = LOG_FILE.get() {
         if let Ok(mut guard) = lock.lock() {
             if let Some(f) = guard.as_mut() {

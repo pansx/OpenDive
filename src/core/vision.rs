@@ -372,20 +372,174 @@ impl OcrWorkerPool {
         }
     }
 
+    fn site_packages_for_python(py_exe: &Path) -> Option<PathBuf> {
+        let parent = py_exe.parent()?;
+        let env_root = if parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.eq_ignore_ascii_case("Scripts"))
+            .unwrap_or(false)
+        {
+            parent.parent()?
+        } else {
+            parent
+        };
+        let sp = env_root.join("Lib").join("site-packages");
+        if sp.is_dir() {
+            Some(sp)
+        } else {
+            None
+        }
+    }
+
+    fn parse_paddleocr_version_in_site_packages(sp: &Path) -> (u32, u32) {
+        if let Ok(rd) = std::fs::read_dir(sp) {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if let Some(rest) = name.strip_prefix("paddleocr-") {
+                    if let Some(ver) = rest.strip_suffix(".dist-info") {
+                        let mut parts = ver.split('.');
+                        let maj = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                        let min = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                        return (maj, min);
+                    }
+                }
+            }
+        }
+        (0, 0)
+    }
+
+    fn inspect_python_ocr_cap(py_exe: &Path) -> u8 {
+        // Priority score for automatic Python interpreter discovery:
+        // 4 = CUDA GPU + PaddleOCR >= 3.7 (PP-OCRv6 support)
+        // 3 = CUDA GPU + PaddleOCR (older v2/v3)
+        // 2 = CPU + PaddleOCR >= 3.7 (PP-OCRv6 support)
+        // 1 = CPU + PaddleOCR / RapidOCR
+        // 0 = No OCR installed
+        let Some(sp) = Self::site_packages_for_python(py_exe) else {
+            return 0;
+        };
+        let has_paddleocr = sp.join("paddleocr").is_dir();
+        let has_rapidocr = sp.join("rapidocr_onnxruntime").is_dir();
+        if !has_paddleocr && !has_rapidocr {
+            return 0;
+        }
+        let ver = if has_paddleocr {
+            Self::parse_paddleocr_version_in_site_packages(&sp)
+        } else {
+            (0, 0)
+        };
+        let has_v6 = ver >= (3, 7);
+        let has_gpu_paddle = if has_paddleocr {
+            let ver_file = sp.join("paddle").join("version").join("__init__.py");
+            std::fs::read_to_string(&ver_file)
+                .map(|txt| {
+                    txt.lines().any(|line| {
+                        let t = line.trim();
+                        t.starts_with("cuda_version")
+                            && !t.contains("'False'")
+                            && !t.contains("\"False\"")
+                            && !t.contains("= False")
+                    })
+                })
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        match (has_gpu_paddle, has_v6) {
+            (true, true) => 4,
+            (true, false) => 3,
+            (false, true) => 2,
+            (false, false) => 1,
+        }
+    }
+
+    fn find_project_local_venv_python() -> Option<String> {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                roots.push(dir.to_path_buf());
+                if let Some(p1) = dir.parent() {
+                    roots.push(p1.to_path_buf());
+                    if let Some(p2) = p1.parent() {
+                        roots.push(p2.to_path_buf());
+                        if let Some(p3) = p2.parent() {
+                            roots.push(p3.to_path_buf());
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            roots.push(cwd);
+        }
+        for root in roots {
+            for rel in [r".venv-ocr\Scripts\python.exe", r".venv\Scripts\python.exe"] {
+                let candidate = root.join(rel);
+                if candidate.is_file() && Self::inspect_python_ocr_cap(&candidate) > 0 {
+                    return Some(candidate.to_string_lossy().to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn collect_conda_pythons() -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut bases = vec![PathBuf::from(r"C:\ProgramData\Anaconda3\envs")];
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let p = PathBuf::from(profile);
+            bases.push(p.join(".conda").join("envs"));
+            bases.push(p.join("miniconda3").join("envs"));
+            bases.push(p.join("anaconda3").join("envs"));
+        }
+        for base in bases {
+            if let Ok(rd) = std::fs::read_dir(&base) {
+                for entry in rd.flatten() {
+                    let py = entry.path().join("python.exe");
+                    if py.is_file() {
+                        out.push(py);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     fn find_python() -> Result<String, String> {
-        let mut candidates: Vec<String> = Vec::new();
+        // 1. Explicit override via OPENDIVE_PYTHON
         if let Ok(p) = std::env::var("OPENDIVE_PYTHON") {
             let t = p.trim();
             if !t.is_empty() {
-                candidates.push(t.to_string());
+                return Ok(t.to_string());
             }
         }
-        candidates.push("python".to_string());
-        candidates.push(r"C:\ProgramData\Anaconda3\python.exe".to_string());
-        candidates.push("python3".to_string());
 
-        for py in candidates {
-            let ok = Command::new(&py)
+        // 2. Always prefer self-contained project-local `.venv-ocr` (or `.venv`) first!
+        if let Some(local_venv) = Self::find_project_local_venv_python() {
+            return Ok(local_venv);
+        }
+
+        // 3. Fallback: scan system/conda environments (GPU+v6 > GPU > CPU+v6 > CPU)
+        let mut best: Option<(u8, String)> = None;
+        let mut known_paths = vec![PathBuf::from(r"C:\ProgramData\Anaconda3\python.exe")];
+        known_paths.extend(Self::collect_conda_pythons());
+        for py_path in known_paths {
+            if !py_path.is_file() {
+                continue;
+            }
+            let score = Self::inspect_python_ocr_cap(&py_path);
+            if score > best.as_ref().map(|(s, _)| *s).unwrap_or(0) {
+                best = Some((score, py_path.to_string_lossy().to_string()));
+            }
+        }
+        if let Some((_, best_py)) = best {
+            return Ok(best_py);
+        }
+
+        // 2. Fallback: probe PATH python executables.
+        for py in ["python", "python3"] {
+            let ok = Command::new(py)
                 .args([
                     "-c",
                     "import importlib.util as u; assert u.find_spec('paddleocr') or u.find_spec('rapidocr_onnxruntime')",
@@ -397,7 +551,7 @@ impl OcrWorkerPool {
                 .map(|s| s.success())
                 .unwrap_or(false);
             if ok {
-                return Ok(py);
+                return Ok(py.to_string());
             }
         }
         Err(
@@ -462,19 +616,7 @@ impl OcrWorkerPool {
         })
     }
 
-    pub fn run_ocr(
-        &self,
-        bgr: &[u8],
-        width: i32,
-        height: i32,
-        stride: usize,
-        offset_x: i32,
-        offset_y: i32,
-        lang: &str,
-        min_score: f64,
-        contains: Option<&str>,
-        engine: Option<&str>,
-    ) -> Result<Value, String> {
+    fn send_worker_request(&self, mut req: Value) -> Result<Value, String> {
         let mut guard = self
             .proc
             .lock()
@@ -488,20 +630,10 @@ impl OcrWorkerPool {
             let req_id = proc.next_id;
             proc.next_id += 1;
 
-            let req = json!({
-                "id": req_id,
-                "op": "ocr",
-                "bgr_base64": base64_encode(bgr),
-                "width": width,
-                "height": height,
-                "stride": stride,
-                "offset_x": offset_x,
-                "offset_y": offset_y,
-                "lang": lang,
-                "min_score": min_score,
-                "contains": contains.unwrap_or(""),
-                "engine": engine.unwrap_or("auto"),
-            });
+            if let Some(obj) = req.as_object_mut() {
+                obj.insert("id".to_string(), json!(req_id));
+                obj.insert("op".to_string(), json!("ocr"));
+            }
             let line = serde_json::to_string(&req).unwrap_or_default() + "\n";
             if proc.stdin.write_all(line.as_bytes()).is_err() || proc.stdin.flush().is_err() {
                 *guard = None;
@@ -535,6 +667,76 @@ impl OcrWorkerPool {
             }
         }
         Err("OCR worker failed after retry".to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_ocr(
+        &self,
+        bgr: &[u8],
+        width: i32,
+        height: i32,
+        stride: usize,
+        offset_x: i32,
+        offset_y: i32,
+        lang: &str,
+        min_score: f64,
+        contains: Option<&str>,
+        engine: Option<&str>,
+        use_gpu: Option<bool>,
+        model: Option<&str>,
+    ) -> Result<Value, String> {
+        let req = json!({
+            "bgr_base64": base64_encode(bgr),
+            "width": width,
+            "height": height,
+            "stride": stride,
+            "offset_x": offset_x,
+            "offset_y": offset_y,
+            "lang": lang,
+            "min_score": min_score,
+            "contains": contains.unwrap_or(""),
+            "engine": engine.unwrap_or("auto"),
+            "use_gpu": use_gpu,
+            "model": model.unwrap_or("medium"),
+        });
+        self.send_worker_request(req)
+    }
+
+    /// Run PaddleOCR directly on an external image file (`image_path`) or base64-encoded image
+    /// (`image_base64`, PNG/JPG/BMP/WebP), without capturing the screen or binding a window.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_ocr_image(
+        &self,
+        image_path: Option<&str>,
+        image_base64: Option<&str>,
+        roi: Option<Roi>,
+        lang: &str,
+        min_score: f64,
+        contains: Option<&str>,
+        engine: Option<&str>,
+        use_gpu: Option<bool>,
+        model: Option<&str>,
+    ) -> Result<Value, String> {
+        let mut req = json!({
+            "lang": lang,
+            "min_score": min_score,
+            "contains": contains.unwrap_or(""),
+            "engine": engine.unwrap_or("auto"),
+            "use_gpu": use_gpu,
+            "model": model.unwrap_or("medium"),
+        });
+        if let Some(obj) = req.as_object_mut() {
+            if let Some(p) = image_path {
+                obj.insert("image_path".to_string(), json!(p));
+            }
+            if let Some(b) = image_base64 {
+                obj.insert("image_base64".to_string(), json!(b));
+            }
+            if let Some(r) = roi {
+                obj.insert("roi".to_string(), json!(r));
+            }
+        }
+        self.send_worker_request(req)
     }
 }
 

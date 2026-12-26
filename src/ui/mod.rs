@@ -59,6 +59,16 @@ const CLOSE_CX: f32 = 449.0;
 const CLOSE_CY: f32 = 22.0;
 const CLOSE_R: f32 = 12.5;
 
+// Collapsed mini-pill geometry when Skydive is running:
+// Keeps the Stop button fixed at (ACT_CX, ACT_CY) so hovering it expands smoothly with zero jump.
+const MINI_X: f32 = ACT_CX - 27.0;
+const MINI_Y: f32 = TOP_Y;
+const MINI_W: f32 = 54.0;
+const MINI_H: f32 = TOP_H;
+const MINI_R: f32 = 27.0;
+const MINI_CLOSE_CX: f32 = MINI_X + MINI_W - 2.0;
+const MINI_CLOSE_CY: f32 = CLOSE_CY;
+
 // Bottom status pill geometry (logical px)
 const BOT_Y: f32 = 82.0;
 const BOT_H: f32 = 38.0;
@@ -160,6 +170,8 @@ struct AppState {
     rt: tokio::runtime::Runtime,
 
     hover: Hit,
+    hover_expanded: bool,
+    edit_visible: bool,
     dragging: bool,
     drag_start_cursor: win32::POINT,
     drag_start_win: win32::POINT,
@@ -175,6 +187,12 @@ struct AppState {
 impl AppState {
     fn is_active(&self) -> bool {
         !self.sessions.is_empty()
+    }
+
+    /// While Skydive is running, collapse the pill to just Stop + Close unless
+    /// the user hovered the Stop button to expand it.
+    fn is_collapsed(&self) -> bool {
+        self.is_active() && !self.hover_expanded
     }
 
     fn px(&self, logical: f32) -> i32 {
@@ -210,7 +228,7 @@ impl AppState {
         }
     }
 
-    fn hit_test(&self, lx: f32, ly: f32) -> Hit {
+    fn hit_test_expanded(&self, lx: f32, ly: f32) -> Hit {
         if dist(lx, ly, CLOSE_CX, CLOSE_CY) <= CLOSE_R + 2.0 {
             return Hit::Close;
         }
@@ -243,6 +261,89 @@ impl AppState {
             return Hit::Drag;
         }
         Hit::None
+    }
+
+    fn hit_test(&self, lx: f32, ly: f32) -> Hit {
+        if self.is_collapsed() {
+            if dist(lx, ly, MINI_CLOSE_CX, MINI_CLOSE_CY) <= CLOSE_R + 2.0 {
+                return Hit::Close;
+            }
+            if dist(lx, ly, ACT_CX, ACT_CY) <= ACT_R + 1.0 {
+                return Hit::Action;
+            }
+            if sd_rounded_box(
+                lx - (MINI_X + MINI_W * 0.5),
+                ly - (MINI_Y + MINI_H * 0.5),
+                MINI_W * 0.5,
+                MINI_H * 0.5,
+                MINI_R,
+            ) <= 0.0
+            {
+                return Hit::Drag;
+            }
+            return Hit::None;
+        }
+        self.hit_test_expanded(lx, ly)
+    }
+
+    fn sync_edit_visibility(&mut self) {
+        if self.edit_hwnd.is_null() {
+            return;
+        }
+        let should_show = !self.is_collapsed();
+        if should_show == self.edit_visible {
+            return;
+        }
+        unsafe {
+            if should_show {
+                self.edit_visible = true;
+                self.sync_edit_position();
+                win32::ShowWindow(self.edit_hwnd, win32::SW_SHOWNOACTIVATE);
+            } else {
+                if win32::GetFocus() == self.edit_hwnd {
+                    win32::SetFocus(ptr::null_mut());
+                }
+                win32::ShowWindow(self.edit_hwnd, win32::SW_HIDE);
+                self.edit_visible = false;
+            }
+        }
+    }
+
+    fn update_hover_collapse_state(&mut self) {
+        if !self.is_active() {
+            if self.hover_expanded {
+                self.hover_expanded = false;
+            }
+            self.sync_edit_visibility();
+            return;
+        }
+        if !self.hover_expanded || self.dragging {
+            self.sync_edit_visibility();
+            return;
+        }
+        unsafe {
+            // Keep expanded while user is typing in the input box.
+            if !self.edit_hwnd.is_null() && win32::GetFocus() == self.edit_hwnd {
+                return;
+            }
+            let mut pt = win32::POINT::default();
+            if win32::GetCursorPos(&mut pt) == 0 {
+                return;
+            }
+            let lx = (pt.x - self.win_x) as f32 / self.scale;
+            let ly = (pt.y - self.win_y) as f32 / self.scale;
+            let in_edit = lx >= EDIT_X - 4.0
+                && lx <= EDIT_X + EDIT_W + 4.0
+                && ly >= EDIT_Y - 4.0
+                && ly <= EDIT_Y + EDIT_H + 4.0;
+            if in_edit || self.hit_test_expanded(lx, ly) != Hit::None {
+                return;
+            }
+        }
+        self.hover_expanded = false;
+        self.hover = Hit::None;
+        self.sync_edit_visibility();
+        self.dirty = true;
     }
 
     fn read_edit_text(&self) -> String {
@@ -347,6 +448,7 @@ impl AppState {
         };
 
         let init_phase = UiPhase::Connecting(connecting_label);
+        self.hover_expanded = false;
         self.sessions.insert(
             conversation_id.clone(),
             RunningSession {
@@ -360,6 +462,7 @@ impl AppState {
             },
         );
         self.sync_pill_phase();
+        self.sync_edit_visibility();
 
         let shared = self.shared.clone();
         self.rt.spawn(async move {
@@ -409,6 +512,8 @@ impl AppState {
         }
         if self.sessions.is_empty() {
             self.mic_level.store(0.0f32.to_bits(), Ordering::Relaxed);
+            self.hover_expanded = false;
+            self.sync_edit_visibility();
         }
     }
 
@@ -417,6 +522,8 @@ impl AppState {
             rs.handle.stop();
         }
         self.mic_level.store(0.0f32.to_bits(), Ordering::Relaxed);
+        self.hover_expanded = false;
+        self.sync_edit_visibility();
     }
 
     fn on_submit(&mut self) {
@@ -734,12 +841,23 @@ impl AppState {
             if !self.sessions.is_empty() {
                 self.sync_pill_phase();
             } else {
+                self.hover_expanded = false;
+                self.sync_edit_visibility();
                 self.dirty = true;
             }
         }
+        self.update_hover_collapse_state();
     }
 
     fn sync_edit_position(&self) {
+        if self.edit_hwnd.is_null() {
+            return;
+        }
+        let flags = if self.is_collapsed() {
+            win32::SWP_NOACTIVATE | win32::SWP_HIDEWINDOW
+        } else {
+            win32::SWP_NOACTIVATE | win32::SWP_SHOWWINDOW
+        };
         unsafe {
             win32::SetWindowPos(
                 self.edit_hwnd,
@@ -748,12 +866,13 @@ impl AppState {
                 self.win_y + self.px(EDIT_Y),
                 self.px(EDIT_W),
                 self.px(EDIT_H),
-                win32::SWP_NOACTIVATE | win32::SWP_SHOWWINDOW,
+                flags,
             );
         }
     }
 
     fn render(&mut self) {
+        self.sync_edit_visibility();
         let w = self.win_w as usize;
         let h = self.win_h as usize;
         if self.canvas.len() != w * h {
@@ -763,6 +882,153 @@ impl AppState {
         }
 
         let s = self.scale;
+
+        if self.is_collapsed() {
+            self.status_rect = RectF::default();
+            self.retry_rect = RectF::default();
+
+            // Compact mini pill: only Stop button + top-right Close button
+            draw_shadow_pill(
+                &mut self.canvas,
+                w,
+                h,
+                MINI_X * s,
+                MINI_Y * s,
+                MINI_W * s,
+                MINI_H * s,
+                MINI_R * s,
+                3.0 * s,
+                9.0 * s,
+                0.15,
+            );
+            draw_fill_stroke_pill(
+                &mut self.canvas,
+                w,
+                h,
+                MINI_X * s,
+                MINI_Y * s,
+                MINI_W * s,
+                MINI_H * s,
+                MINI_R * s,
+                (255, 255, 255),
+                (221, 225, 230),
+                1.0 * s,
+            );
+
+            // Subtle live pulse halo around Stop button
+            let acx = ACT_CX * s;
+            let acy = ACT_CY * s;
+            let pulse = 0.5 + 0.5 * ((self.anim_tick as f32) * 0.22).sin();
+            draw_circle_aa(
+                &mut self.canvas,
+                w,
+                h,
+                acx,
+                acy,
+                (ACT_R + 2.0 + pulse * 1.8) * s,
+                239,
+                68,
+                68,
+                0.16 + pulse * 0.12,
+            );
+
+            let act_col = if self.hover == Hit::Action {
+                (18, 18, 20)
+            } else {
+                (38, 38, 40)
+            };
+            draw_circle_aa(
+                &mut self.canvas,
+                w,
+                h,
+                acx,
+                acy,
+                ACT_R * s,
+                act_col.0,
+                act_col.1,
+                act_col.2,
+                1.0,
+            );
+            let sq = 6.2 * s;
+            draw_rounded_rect_aa(
+                &mut self.canvas,
+                w,
+                h,
+                acx,
+                acy,
+                sq,
+                sq,
+                2.2 * s,
+                255,
+                255,
+                255,
+                1.0,
+            );
+
+            // Compact top-right × Close button
+            let ccx = MINI_CLOSE_CX * s;
+            let ccy = MINI_CLOSE_CY * s;
+            draw_shadow_pill(
+                &mut self.canvas,
+                w,
+                h,
+                (MINI_CLOSE_CX - CLOSE_R) * s,
+                (MINI_CLOSE_CY - CLOSE_R) * s,
+                CLOSE_R * 2.0 * s,
+                CLOSE_R * 2.0 * s,
+                CLOSE_R * s,
+                1.5 * s,
+                4.5 * s,
+                0.14,
+            );
+            let close_bg = if self.hover == Hit::Close {
+                (243, 244, 246)
+            } else {
+                (255, 255, 255)
+            };
+            draw_fill_stroke_pill(
+                &mut self.canvas,
+                w,
+                h,
+                (MINI_CLOSE_CX - CLOSE_R) * s,
+                (MINI_CLOSE_CY - CLOSE_R) * s,
+                CLOSE_R * 2.0 * s,
+                CLOSE_R * 2.0 * s,
+                CLOSE_R * s,
+                close_bg,
+                (221, 225, 230),
+                1.0 * s,
+            );
+            let xr = 4.0 * s;
+            let xw = 1.45 * s;
+            draw_segment_aa(
+                &mut self.canvas,
+                w,
+                h,
+                ccx - xr,
+                ccy - xr,
+                ccx + xr,
+                ccy + xr,
+                xw,
+                (43, 47, 54),
+            );
+            draw_segment_aa(
+                &mut self.canvas,
+                w,
+                h,
+                ccx + xr,
+                ccy - xr,
+                ccx - xr,
+                ccy + xr,
+                xw,
+                (43, 47, 54),
+            );
+
+            self.present_layered_canvas();
+            self.dirty = false;
+            return;
+        }
+
         let mic_on = self.mic_enabled.load(Ordering::Relaxed);
         let mic_lvl = f32::from_bits(self.mic_level.load(Ordering::Relaxed)).clamp(0.0, 1.0);
 
@@ -1188,6 +1454,11 @@ impl AppState {
         }
 
         // 7. Present premultiplied ARGB buffer via UpdateLayeredWindow
+        self.present_layered_canvas();
+        self.dirty = false;
+    }
+
+    fn present_layered_canvas(&self) {
         unsafe {
             let hdc_screen = win32::GetDC(ptr::null_mut());
             let hdc_mem = win32::CreateCompatibleDC(hdc_screen);
@@ -1243,7 +1514,6 @@ impl AppState {
             win32::DeleteDC(hdc_mem);
             win32::ReleaseDC(ptr::null_mut(), hdc_screen);
         }
-        self.dirty = false;
     }
 
     fn save_ui_screenshot(&self, path: &str) {
@@ -1490,6 +1760,8 @@ pub fn run_floating_ui(opts: UiOptions, shared: Arc<SharedAppState>) -> i32 {
             sessions: HashMap::new(),
             rt,
             hover: Hit::None,
+            hover_expanded: false,
+            edit_visible: true,
             dragging: false,
             drag_start_cursor: win32::POINT::default(),
             drag_start_win: win32::POINT::default(),
@@ -1648,7 +1920,13 @@ unsafe extern "system" fn main_wnd_proc(
             let lx = (lparam & 0xFFFF) as i16 as f32 / st.scale;
             let ly = ((lparam >> 16) & 0xFFFF) as i16 as f32 / st.scale;
             let hit = st.hit_test(lx, ly);
-            if hit != st.hover {
+            let mut expanded_now = false;
+            if st.is_collapsed() && hit == Hit::Action {
+                st.hover_expanded = true;
+                st.sync_edit_visibility();
+                expanded_now = true;
+            }
+            if hit != st.hover || expanded_now {
                 st.hover = hit;
                 st.render();
             }
@@ -1663,7 +1941,8 @@ unsafe extern "system" fn main_wnd_proc(
         }
         win32::WM_MOUSELEAVE => {
             st.tracking_leave = false;
-            if st.hover != Hit::None {
+            st.update_hover_collapse_state();
+            if st.hover != Hit::None || st.dirty {
                 st.hover = Hit::None;
                 st.render();
             }

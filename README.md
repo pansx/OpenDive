@@ -32,6 +32,11 @@ OpenDive 的核心能力在于**真正可用的纯后台窗口操作**：你可�
   - 选中窗口后进入 3 选项卡模式选择（前台全屏 / 零注入后台 / 完整 Hook 后台），即刻以浏览器可视区 **80% 等比缩放 + 8 FPS 零压缩 BMP** 展示实时画面，支持直接在画布上点击、拖拽、滚轮（自动换算为缩放前 1:1 真实坐标）以及全键盘透传验证，确认后立即解锁进入待命。
 - **外部 Agent 监督闭环（HTTP + 低延迟 WebSocket）**
   - 内置 `http://127.0.0.1:17891` 与 `ws://127.0.0.1:17891/ws` 接口，开放零拷贝取帧、单点/批量取色、区域找色、常驻 **PaddleOCR** 文字识别、全量后台/前台键鼠直调、实时轨迹订阅与插话纠偏（详见 [AGENTS.md](AGENTS.md)）。
+- **纯前端图色键鼠脚本 CLI 模式（无浮窗、无输入框、即跑即退）**
+  - 通过 `--cli <JSON>` / `--script <JSON|->` / `--script-file <PATH>` 以纯前端脚本模式运行：不启动浮窗与 Web 服务、不连 Skydive、零额度消耗，支持单条指令或 **JSON 数组连续复杂脚本**（后台绑定、抓图、取色、找色、PaddleOCR、`wait_color`/`wait_ocr`/`click_ocr`/`$last.center` 坐标联动与全量键鼠），执行完自动解锁卸载并输出纯净 JSON 到 `stdout` 后立即退出；
+  - 已内置标准 Agent Skill（[skills/opendive/SKILL.md](skills/opendive/SKILL.md)），同时覆盖「Skydive 视觉控制」与「纯图色键鼠脚本 CLI」两种用法。
+- **执行中极简悬浮窗（不挡画面）**
+  - Skydive 开始执行后，置顶悬浮窗自动收起隐藏输入框，仅保留紧凑的 **「停止按钮 + ×」**（其余区域完全透明鼠标穿透）；将鼠标移到停止按钮上才自动平滑展开完整输入框与状态栏。
 - **前后端 CPA 分离（Tailscale + API Key）**
   - **后端（CPA 号池服务器）**：默认监听 `0.0.0.0:17891`（支持 `--cpa-server` 无头常驻且不弹 UAC），集中管理 CPA/Codex 账号池、OAuth 单点刷新与 429 冷却轮换，自动生成强随机 `cpa_api_key`（`odk_...`），明文 Token 永不离开服务器；
   - **前端（边缘自动化设备）**：在设置页填入远端 CPA 后端的 Tailscale 地址（`https://3090.xxx.ts.net` 或 `http://100.x.y.z:17891`）与 API Key，即可 0 账号运行——本地独立保存会话历史、执行后台抓帧/图色/OCR/键鼠与录像，建连后 WebRTC 媒体流本地直连 OpenAI，零服务器视频带宽开销。
@@ -256,7 +261,7 @@ OpenDive/
 3. **账号凭证（二选一）**：已登录本地 Codex（`%USERPROFILE%\.codex\auth.json`），或在 Web 面板导入 CPA `codex-*.json` 凭证。
 4. **WebRTC 运行时**：已安装 OpenAI Codex 桌面版（自动定位 `SkydiveRTC.dll`），或设置环境变量 `SKYDIVE_RTC_DIR` / 将 DLL 放在可执行文件同目录。
 5. **FFmpeg**：用于 H.264 推流与录像 MP4 封装，确保 `ffmpeg.exe` 在 `PATH` 中，或放在可执行文件同目录，或设置 `FFMPEG_PATH`。
-6. **PaddleOCR（可选）**：仅在使用 `/api/vision/ocr` 时需要，可通过 `OPENDIVE_PYTHON` 指定安装了 `paddleocr` 的 Python 解释器。
+6. **GPU PaddleOCR（PP-OCRv6，项目内自包含 `.venv-ocr`）**：运行一键脚本 `powershell -ExecutionPolicy Bypass -File scripts\setup_ocr_venv.ps1` 即可在项目根目录创建独立 `.venv-ocr`（内含 `paddlepaddle-gpu` CUDA 12.6 + `paddleocr >= 3.7.0`），无需依赖外部 Python/Conda；OpenDive 会自动优先加载 `.venv-ocr\Scripts\python.exe` 并默认使用 GPU `PP-OCRv6_medium`。
 
 ---
 
@@ -302,6 +307,15 @@ cargo build --workspace --release
 --cpa-api-key <KEY>        覆盖本机 CPA 后端 API Key
 --remote-cpa <URL>         边缘前端连接的远端 CPA 后端地址（如 https://3090.xxx.ts.net）
 --remote-cpa-key <KEY>     连接远端 CPA 后端使用的 API Key
+--cli / --script <JSON|->  无浮窗纯图色键鼠脚本 CLI 模式（支持单对象或 JSON 数组，执行完即退，'-' 读 stdin）
+--script-file <PATH>       从文件读取 JSON 脚本数组并执行（stdout 输出纯净 JSON）
+--ocr <IMAGE_PATH>         一键传图执行 GPU PaddleOCR（默认 PP-OCRv6_medium，输出纯净 JSON 后退出）
+--ocr-model <TIER>         PP-OCRv6 模型档位: tiny | small | medium（默认: medium）
+--gpu / --cpu              强制 GPU 或 CPU 运行 PaddleOCR（默认自动探测 CUDA GPU）
+--hwnd <DEC|0xHEX>         CLI 脚本模式前置绑定目标 HWND
+--mode <MODE>              CLI 脚本模式绑定方式: auto | native_hook | wgc_msg | desktop
+--coord-space <SPACE>      CLI 脚本默认坐标系: frame | client | screen
+--keep-going               CLI 脚本单步失败时继续执行后续步骤
 --headless                 无浮窗模式运行并在结束时输出 JSON 统计摘要
 --prompt <TEXT>            初始任务指令
 --model <MODEL>            覆盖模型名称（默认读取面板配置）
