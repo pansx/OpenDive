@@ -16,7 +16,7 @@ use windows_sys::Win32::System::Memory::{
 pub const SHARED_BG_MAGIC: u32 = 0x4F44_4247;
 
 /// Protocol version number.
-pub const SHARED_BG_VERSION: u32 = 1;
+pub const SHARED_BG_VERSION: u32 = 2;
 
 /// Master activation bit; hooks only spoof/filter while this bit is set.
 pub const FLAG_ACTIVE: u32 = 1 << 0;
@@ -60,29 +60,70 @@ pub const HOOK_BIT_GET_KEY_STATE: u32 = 1 << 9;
 pub const HOOK_BIT_GET_KEYBOARD_STATE: u32 = 1 << 10;
 pub const HOOK_BIT_WNDPROC_SUBCLASS: u32 = 1 << 11;
 pub const HOOK_BIT_GET_RAW_INPUT_DATA: u32 = 1 << 12;
+pub const HOOK_BIT_WINDOW_FROM_POINT: u32 = 1 << 13;
+pub const HOOK_BIT_SET_WINDOWS_HOOK_EX: u32 = 1 << 14;
+pub const HOOK_BIT_UNHOOK_WINDOWS_HOOK_EX: u32 = 1 << 15;
 
-/// High-32-bit sentinel tag (`"ODRI"`) embedded into synthetic `WM_INPUT` `HRAWINPUT` (`LPARAM`)
+/// High-32-bit sentinel tag (`"ODRI"`) embedded into synthetic `WM_INPUT` keyboard `HRAWINPUT` (`LPARAM`)
 /// handles posted by the OpenDive host and decoded by `opendive_hook.dll`'s `GetRawInputData` detour.
 pub const SYNTHETIC_HRAWINPUT_TAG: u64 = 0x4F44_5249_0000_0000;
 
+/// High-32-bit sentinel tag (`"ODRM"`) embedded into synthetic `WM_INPUT` mouse `HRAWINPUT` (`LPARAM`).
+pub const SYNTHETIC_HRAWINPUT_MOUSE_TAG: u64 = 0x4F44_524D_0000_0000;
+
+/// Custom `WM_APP + 0x54D` message posted to the subclassed window to invoke captured
+/// `WH_MOUSE_LL` / `WH_KEYBOARD_LL` callbacks synchronously on the target UI thread.
+pub const WM_OPENDIVE_LL_DISPATCH: u32 = 0x854D;
+
 /// Number of lock-free slots in [`SharedBgState::raw_key_ring`] (must be a power of two).
 pub const RAW_KEY_RING_LEN: usize = 64;
+/// Number of lock-free slots in [`SharedBgState::raw_mouse_ring`] (must be a power of two).
+pub const RAW_MOUSE_RING_LEN: usize = 64;
+/// Number of lock-free slots in [`SharedBgState::ll_event_ring`] (must be a power of two).
+pub const LL_EVENT_RING_LEN: usize = 64;
 
 /// Win32 `RAWKEYBOARD::Flags` bits.
 pub const RI_KEY_MAKE: u16 = 0x0000;
 pub const RI_KEY_BREAK: u16 = 0x0001;
 pub const RI_KEY_E0: u16 = 0x0002;
 
+/// Win32 `RAWMOUSE::usFlags` / `usButtonFlags` bits.
+pub const MOUSE_MOVE_RELATIVE: u16 = 0x0000;
+pub const MOUSE_MOVE_ABSOLUTE: u16 = 0x0001;
+pub const RI_MOUSE_LEFT_BUTTON_DOWN: u16 = 0x0001;
+pub const RI_MOUSE_LEFT_BUTTON_UP: u16 = 0x0002;
+pub const RI_MOUSE_RIGHT_BUTTON_DOWN: u16 = 0x0004;
+pub const RI_MOUSE_RIGHT_BUTTON_UP: u16 = 0x0008;
+pub const RI_MOUSE_MIDDLE_BUTTON_DOWN: u16 = 0x0010;
+pub const RI_MOUSE_MIDDLE_BUTTON_UP: u16 = 0x0020;
+pub const RI_MOUSE_WHEEL: u16 = 0x0400;
+pub const RI_MOUSE_HWHEEL: u16 = 0x0800;
+
+/// Event kinds stored in [`LlEventSlot::kind`].
+pub const LL_KIND_MOUSE: u32 = 1;
+pub const LL_KIND_KEYBOARD: u32 = 2;
+
 /// Win32 `WM_KEYDOWN` / `WM_KEYUP` message identifiers.
 pub const WM_KEYDOWN_MSG: u32 = 0x0100;
 pub const WM_KEYUP_MSG: u32 = 0x0101;
 
-/// Returns `Some(slot_index)` if `lparam` is a synthetic `HRAWINPUT` handle produced by OpenDive.
+/// Returns `Some(slot_index)` if `lparam` is a synthetic keyboard `HRAWINPUT` handle produced by OpenDive.
 #[inline]
 pub fn decode_synthetic_raw_input(lparam: isize) -> Option<usize> {
     let raw = lparam as usize as u64;
     if (raw & 0xFFFF_FFFF_0000_0000) == SYNTHETIC_HRAWINPUT_TAG {
         Some((raw & 0xFFFF_FFFF) as usize & (RAW_KEY_RING_LEN - 1))
+    } else {
+        None
+    }
+}
+
+/// Returns `Some(slot_index)` if `lparam` is a synthetic mouse `HRAWINPUT` handle produced by OpenDive.
+#[inline]
+pub fn decode_synthetic_raw_mouse(lparam: isize) -> Option<usize> {
+    let raw = lparam as usize as u64;
+    if (raw & 0xFFFF_FFFF_0000_0000) == SYNTHETIC_HRAWINPUT_MOUSE_TAG {
+        Some((raw & 0xFFFF_FFFF) as usize & (RAW_MOUSE_RING_LEN - 1))
     } else {
         None
     }
@@ -96,6 +137,31 @@ pub struct RawKeySlot {
     pub make_code: AtomicU32,
     pub flags: AtomicU32,
     pub message: AtomicU32,
+}
+
+/// Lock-free slot describing a single synthetic `WM_INPUT` mouse event (`RAWMOUSE`).
+#[repr(C)]
+pub struct RawMouseSlot {
+    pub seq: AtomicU32,
+    pub us_flags: AtomicU32,
+    pub us_button_flags: AtomicU32,
+    pub us_button_data: AtomicU32,
+    pub last_x: AtomicI32,
+    pub last_y: AtomicI32,
+}
+
+/// Lock-free slot describing a single synthetic `WH_MOUSE_LL` or `WH_KEYBOARD_LL` callback event.
+#[repr(C)]
+pub struct LlEventSlot {
+    pub seq: AtomicU32,
+    pub kind: AtomicU32,
+    pub wparam: AtomicU32,
+    pub x: AtomicI32,
+    pub y: AtomicI32,
+    pub mouse_data: AtomicU32,
+    pub vk: AtomicU32,
+    pub scan_code: AtomicU32,
+    pub flags: AtomicU32,
 }
 
 /// Default maximum heartbeat age (milliseconds) before the DLL watchdog disables hooks.
@@ -152,6 +218,11 @@ pub struct SharedBgState {
     pub synthetic_msg_seq: AtomicU32,
     pub raw_key_seq: AtomicU32,
     pub raw_key_ring: [RawKeySlot; RAW_KEY_RING_LEN],
+    pub focused_child_hwnd: AtomicU64,
+    pub raw_mouse_seq: AtomicU32,
+    pub ll_event_seq: AtomicU32,
+    pub raw_mouse_ring: [RawMouseSlot; RAW_MOUSE_RING_LEN],
+    pub ll_event_ring: [LlEventSlot; LL_EVENT_RING_LEN],
 }
 
 impl SharedBgState {
@@ -183,6 +254,28 @@ impl SharedBgState {
             slot.make_code.store(0, Ordering::Relaxed);
             slot.flags.store(0, Ordering::Relaxed);
             slot.message.store(0, Ordering::Relaxed);
+        }
+        self.focused_child_hwnd.store(hwnd, Ordering::Relaxed);
+        self.raw_mouse_seq.store(0, Ordering::Relaxed);
+        self.ll_event_seq.store(0, Ordering::Relaxed);
+        for slot in &self.raw_mouse_ring {
+            slot.seq.store(0, Ordering::Relaxed);
+            slot.us_flags.store(0, Ordering::Relaxed);
+            slot.us_button_flags.store(0, Ordering::Relaxed);
+            slot.us_button_data.store(0, Ordering::Relaxed);
+            slot.last_x.store(0, Ordering::Relaxed);
+            slot.last_y.store(0, Ordering::Relaxed);
+        }
+        for slot in &self.ll_event_ring {
+            slot.seq.store(0, Ordering::Relaxed);
+            slot.kind.store(0, Ordering::Relaxed);
+            slot.wparam.store(0, Ordering::Relaxed);
+            slot.x.store(0, Ordering::Relaxed);
+            slot.y.store(0, Ordering::Relaxed);
+            slot.mouse_data.store(0, Ordering::Relaxed);
+            slot.vk.store(0, Ordering::Relaxed);
+            slot.scan_code.store(0, Ordering::Relaxed);
+            slot.flags.store(0, Ordering::Relaxed);
         }
         std::sync::atomic::fence(Ordering::Release);
     }
@@ -334,6 +427,114 @@ impl SharedBgState {
             slot.make_code.load(Ordering::Relaxed) as u16,
             slot.flags.load(Ordering::Relaxed) as u16,
             slot.message.load(Ordering::Relaxed),
+        ))
+    }
+
+    /// Sets the deepest child window currently targeted for `WindowFromPoint` / `GetFocus`.
+    #[inline]
+    pub fn set_focused_child(&self, hwnd: u64) {
+        self.focused_child_hwnd.store(hwnd, Ordering::Release);
+    }
+
+    /// Reads the deepest child window currently targeted, falling back to `bound_hwnd`.
+    #[inline]
+    pub fn focused_child(&self) -> u64 {
+        let ch = self.focused_child_hwnd.load(Ordering::Acquire);
+        if ch != 0 {
+            ch
+        } else {
+            self.bound_hwnd.load(Ordering::Acquire)
+        }
+    }
+
+    /// Enqueues a synthetic Raw Input mouse event (`RAWMOUSE`) and returns the tagged
+    /// synthetic `HRAWINPUT` (`LPARAM`) for `PostMessageW(hwnd, WM_INPUT, 0, lparam)`.
+    pub fn push_raw_mouse(
+        &self,
+        us_flags: u16,
+        us_button_flags: u16,
+        us_button_data: u16,
+        last_x: i32,
+        last_y: i32,
+    ) -> isize {
+        let seq = self.raw_mouse_seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let idx = (seq as usize) & (RAW_MOUSE_RING_LEN - 1);
+        let slot = &self.raw_mouse_ring[idx];
+        slot.us_flags.store(us_flags as u32, Ordering::Relaxed);
+        slot.us_button_flags.store(us_button_flags as u32, Ordering::Relaxed);
+        slot.us_button_data.store(us_button_data as u32, Ordering::Relaxed);
+        slot.last_x.store(last_x, Ordering::Relaxed);
+        slot.last_y.store(last_y, Ordering::Relaxed);
+        slot.seq.store(seq, Ordering::Release);
+        (SYNTHETIC_HRAWINPUT_MOUSE_TAG | (idx as u64)) as usize as isize
+    }
+
+    /// Reads `(us_flags, us_button_flags, us_button_data, last_x, last_y)` from `raw_mouse_ring`.
+    #[inline]
+    pub fn read_raw_mouse(&self, idx: usize) -> Option<(u16, u16, u16, i32, i32)> {
+        let slot = self.raw_mouse_ring.get(idx)?;
+        if slot.seq.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        Some((
+            slot.us_flags.load(Ordering::Relaxed) as u16,
+            slot.us_button_flags.load(Ordering::Relaxed) as u16,
+            slot.us_button_data.load(Ordering::Relaxed) as u16,
+            slot.last_x.load(Ordering::Relaxed),
+            slot.last_y.load(Ordering::Relaxed),
+        ))
+    }
+
+    /// Enqueues a synthetic `WH_MOUSE_LL` event and returns its ring index.
+    pub fn push_ll_mouse(&self, wm_msg: u32, screen_x: i32, screen_y: i32, mouse_data: u32) -> usize {
+        let seq = self.ll_event_seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let idx = (seq as usize) & (LL_EVENT_RING_LEN - 1);
+        let slot = &self.ll_event_ring[idx];
+        slot.kind.store(LL_KIND_MOUSE, Ordering::Relaxed);
+        slot.wparam.store(wm_msg, Ordering::Relaxed);
+        slot.x.store(screen_x, Ordering::Relaxed);
+        slot.y.store(screen_y, Ordering::Relaxed);
+        slot.mouse_data.store(mouse_data, Ordering::Relaxed);
+        slot.vk.store(0, Ordering::Relaxed);
+        slot.scan_code.store(0, Ordering::Relaxed);
+        slot.flags.store(0, Ordering::Relaxed);
+        slot.seq.store(seq, Ordering::Release);
+        idx
+    }
+
+    /// Enqueues a synthetic `WH_KEYBOARD_LL` event and returns its ring index.
+    pub fn push_ll_key(&self, wm_msg: u32, vk: u16, scan_code: u16, flags: u32) -> usize {
+        let seq = self.ll_event_seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let idx = (seq as usize) & (LL_EVENT_RING_LEN - 1);
+        let slot = &self.ll_event_ring[idx];
+        slot.kind.store(LL_KIND_KEYBOARD, Ordering::Relaxed);
+        slot.wparam.store(wm_msg, Ordering::Relaxed);
+        slot.x.store(0, Ordering::Relaxed);
+        slot.y.store(0, Ordering::Relaxed);
+        slot.mouse_data.store(0, Ordering::Relaxed);
+        slot.vk.store(vk as u32, Ordering::Relaxed);
+        slot.scan_code.store(scan_code as u32, Ordering::Relaxed);
+        slot.flags.store(flags, Ordering::Relaxed);
+        slot.seq.store(seq, Ordering::Release);
+        idx
+    }
+
+    /// Reads `(kind, wparam, x, y, mouse_data, vk, scan_code, flags)` from `ll_event_ring`.
+    #[inline]
+    pub fn read_ll_event(&self, idx: usize) -> Option<(u32, u32, i32, i32, u32, u32, u32, u32)> {
+        let slot = self.ll_event_ring.get(idx)?;
+        if slot.seq.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        Some((
+            slot.kind.load(Ordering::Relaxed),
+            slot.wparam.load(Ordering::Relaxed),
+            slot.x.load(Ordering::Relaxed),
+            slot.y.load(Ordering::Relaxed),
+            slot.mouse_data.load(Ordering::Relaxed),
+            slot.vk.load(Ordering::Relaxed),
+            slot.scan_code.load(Ordering::Relaxed),
+            slot.flags.load(Ordering::Relaxed),
         ))
     }
 }
@@ -510,8 +711,9 @@ mod tests {
         assert_eq!(offset_of!(SharedBgState, raw_key_seq), 324);
         assert_eq!(offset_of!(SharedBgState, raw_key_ring), 328);
         assert_eq!(size_of::<RawKeySlot>(), 20);
-        assert_eq!(size_of::<SharedBgState>(), 328 + 20 * RAW_KEY_RING_LEN);
-        assert!(size_of::<SharedBgState>() <= 4096);
+        assert_eq!(size_of::<RawMouseSlot>(), 24);
+        assert_eq!(size_of::<LlEventSlot>(), 36);
+        assert!(size_of::<SharedBgState>() <= 8192);
     }
 
     #[test]

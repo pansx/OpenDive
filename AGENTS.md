@@ -2,7 +2,7 @@
 
 本文档面向外部 AI Agent（如 Codex、Claude Code、Antigravity 或自动化监督脚本），说明如何通过 OpenDive 内嵌的本地 **HTTP API** 与 **低延迟 WebSocket (`/ws`)** 实现：
 
-- **多会话并发与后台目标窗口绑定**（WGC 后台抓帧 + `PostMessageW` / 13 项纯 Rust Hook 含 Raw Input 键盘注入）
+- **多会话并发与后台目标窗口绑定**（WGC 后台抓帧 + `PostMessageW` / 16 项纯 Rust Hook 含 Raw Input 键鼠、`WindowFromPoint` 与低级键鼠钩子重放，兼容 Qt5 / UU 远程等）
 - **按需输入锁定与自动解锁**（平时待命不抢原生键鼠，仅在操作期间锁定，停止或确认后立即解锁以便人工介入）
 - **Agent 对话监控、实时插话纠偏、录像落盘与 Skill 沉淀**
 - **零拷贝直播帧 / 后台帧取图、取色、区域找色、常驻 PaddleOCR**
@@ -167,7 +167,7 @@ OpenDive 支持为**每个逻辑对话 (`conversation_id`) 独立绑定不同后
 | `mode` | 机制与特性 | 适用场景 |
 | --- | --- | --- |
 | **`auto`**（默认） | 优先以 `native_hook` 注入 `opendive_hook.dll`；若目标为 32 位进程或无权限注入，平滑回退到 `wgc_msg` | 绝大多数后台窗口（推荐默认） |
-| **`native_hook`** | 向 64 位非反作弊进程注入纯 Rust `opendive_hook.dll`（13 项 Hook，掩码 `0x1FFF`）：后台焦点伪装、虚拟光标/剪裁锁、虚拟鼠标与按键状态、**`WM_INPUT` + `GetRawInputData` 虚拟键盘注入**、物理鼠标屏蔽与 5s 心跳看门狗自动卸载 | DX11/DX12/OpenGL/Vulkan 游戏、DirectInput/Raw Input 游戏、常规需要失焦保持激活的桌面应用 |
+| **`native_hook`** | 向 64 位非反作弊进程注入纯 Rust `opendive_hook.dll`（16 项 Hook，掩码 `0xFFFF`）：后台焦点伪装（含最深层子窗口）、虚拟光标/剪裁锁、**`WindowFromPoint` 遮挡伪装**、虚拟鼠标与按键状态、**`WM_INPUT` + `GetRawInputData` 虚拟键盘与鼠标注入**、**`SetWindowsHookExW`/`UnhookWindowsHookEx`（`WH_MOUSE_LL`/`WH_KEYBOARD_LL`）物理隔离与合成重放**、物理鼠标屏蔽与 5s 心跳看门狗自动卸载 | DX11/DX12/OpenGL/Vulkan 游戏、DirectInput/Raw Input 游戏、UU 远程（`GameViewer.exe`）等远程桌面客户端与失焦即暂停的桌面应用 |
 | **`wgc_msg`** | 零注入后台：WGC 后台抓帧（回退 `PrintWindow`）+ 修复版 `PostMessageW`（客户区缩放、`MK_*` 掩码、硬件扫描码、`ClientToScreen` 滚轮） | 标准 Win32 控件应用、Electron/浏览器或不想注入 DLL 的窗口 |
 | **`desktop`** | 不绑定窗口，作用于整个前台桌面（`SendInput` + 全屏 GDI 采集） | 跨多窗口桌面操作 |
 

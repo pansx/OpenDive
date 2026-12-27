@@ -16,7 +16,9 @@ use opendive_bg_ipc::{
     HOOK_BIT_GET_ASYNC_KEY_STATE, HOOK_BIT_GET_CLIP_CURSOR, HOOK_BIT_GET_CURSOR_POS,
     HOOK_BIT_GET_FOCUS, HOOK_BIT_GET_FOREGROUND_WINDOW, HOOK_BIT_GET_KEYBOARD_STATE,
     HOOK_BIT_GET_KEY_STATE, HOOK_BIT_GET_MESSAGE_POS, HOOK_BIT_GET_RAW_INPUT_DATA,
-    HOOK_BIT_SET_CURSOR_POS, HOOK_BIT_WNDPROC_SUBCLASS, HOOK_STATUS_UNLOADED,
+    HOOK_BIT_SET_CURSOR_POS, HOOK_BIT_SET_WINDOWS_HOOK_EX, HOOK_BIT_UNHOOK_WINDOWS_HOOK_EX,
+    HOOK_BIT_WINDOW_FROM_POINT, HOOK_BIT_WNDPROC_SUBCLASS, HOOK_STATUS_UNLOADED,
+    MOUSE_MOVE_RELATIVE, RI_MOUSE_LEFT_BUTTON_DOWN,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
@@ -25,12 +27,24 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetActiveWindow, GetAsyncKeyState, GetFocus, GetKeyState, GetKeyboardState,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetClipCursor, GetCursorPos, GetForegroundWindow, GetMessagePos, GetMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SendMessageW, SetCursorPos, TranslateMessage, MSG, WA_INACTIVE,
+    CallNextHookEx, ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetClientRect, GetClipCursor, GetCursorPos, GetForegroundWindow, GetMessagePos, GetMessageW,
+    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetCursorPos, SetWindowsHookExW,
+    TranslateMessage, UnhookWindowsHookEx, WindowFromPoint, MSG, WA_INACTIVE, WH_MOUSE_LL,
     WM_ACTIVATE, WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_KILLFOCUS,
-    WM_MOUSEMOVE, WM_NCMOUSEMOVE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCMOUSEMOVE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetRawInputData(
+        hrawinput: *mut std::ffi::c_void,
+        uicommand: u32,
+        pdata: *mut std::ffi::c_void,
+        pcbsize: *mut u32,
+        cbsizeheader: u32,
+    ) -> u32;
+}
 
 static SEEN_ACTIVATE_INACTIVE: AtomicUsize = AtomicUsize::new(0);
 static SEEN_ACTIVATEAPP_FALSE: AtomicUsize = AtomicUsize::new(0);
@@ -38,6 +52,18 @@ static SEEN_KILLFOCUS: AtomicUsize = AtomicUsize::new(0);
 static SEEN_CAPTURECHANGED: AtomicUsize = AtomicUsize::new(0);
 static SEEN_MOUSEMOVE: AtomicUsize = AtomicUsize::new(0);
 static SEEN_NCMOUSEMOVE: AtomicUsize = AtomicUsize::new(0);
+static SEEN_LL_MOUSE_EVENTS: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "system" fn test_ll_mouse_proc(
+    n_code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if n_code >= 0 && wparam == WM_LBUTTONDOWN as WPARAM {
+        SEEN_LL_MOUSE_EVENTS.fetch_add(1, Ordering::SeqCst);
+    }
+    CallNextHookEx(null_mut(), n_code, wparam, lparam)
+}
 
 unsafe extern "system" fn test_wndproc(
     hwnd: HWND,
@@ -125,6 +151,7 @@ fn live_inject_spoof_filter_and_clean_unload() {
     SEEN_CAPTURECHANGED.store(0, Ordering::SeqCst);
     SEEN_MOUSEMOVE.store(0, Ordering::SeqCst);
     SEEN_NCMOUSEMOVE.store(0, Ordering::SeqCst);
+    SEEN_LL_MOUSE_EVENTS.store(0, Ordering::SeqCst);
 
     // 1. Spawn hidden test window with an active Win32 message loop.
     let (tx, rx) = mpsc::channel::<usize>();
@@ -189,6 +216,9 @@ fn live_inject_spoof_filter_and_clean_unload() {
         | HOOK_BIT_GET_KEY_STATE
         | HOOK_BIT_GET_KEYBOARD_STATE
         | HOOK_BIT_GET_RAW_INPUT_DATA
+        | HOOK_BIT_WINDOW_FROM_POINT
+        | HOOK_BIT_SET_WINDOWS_HOOK_EX
+        | HOOK_BIT_UNHOOK_WINDOWS_HOOK_EX
         | HOOK_BIT_WNDPROC_SUBCLASS;
 
     let st = ctrl.status();
@@ -196,7 +226,7 @@ fn live_inject_spoof_filter_and_clean_unload() {
     assert!(st.is_heartbeat_fresh);
     assert_eq!(
         st.active_hooks_mask, expected_mask,
-        "all 12 hooks should be installed (got {:#x}, expected {:#x})",
+        "all 16 hooks should be installed (got {:#x}, expected {:#x})",
         st.active_hooks_mask, expected_mask
     );
 
@@ -312,6 +342,49 @@ fn live_inject_spoof_filter_and_clean_unload() {
 
         SendMessageW(hwnd, WM_MOUSEMOVE, 0, matching_lparam);
         assert_eq!(SEEN_MOUSEMOVE.load(Ordering::SeqCst), 1);
+
+        // 6b. Verify WindowFromPoint spoof returns bound hwnd even though window is hidden.
+        let mut expected_pt = POINT { x: 123, y: 234 };
+        assert_ne!(ClientToScreen(hwnd, &mut expected_pt), 0);
+        assert_eq!(WindowFromPoint(expected_pt), hwnd);
+
+        // 6c. Verify synthetic Raw Input mouse (ODRM) via GetRawInputData.
+        let raw_mouse_lp = ctrl
+            .push_raw_mouse(MOUSE_MOVE_RELATIVE, RI_MOUSE_LEFT_BUTTON_DOWN, 0, 12, -7)
+            .expect("push_raw_mouse");
+        let mut sz: u32 = 0;
+        assert_eq!(
+            GetRawInputData(raw_mouse_lp as *mut std::ffi::c_void, 0x1000_0003, null_mut(), &mut sz, 24),
+            0
+        );
+        assert_eq!(sz, 48);
+        let mut buf = [0u8; 48];
+        let written = GetRawInputData(
+            raw_mouse_lp as *mut std::ffi::c_void,
+            0x1000_0003,
+            buf.as_mut_ptr() as *mut std::ffi::c_void,
+            &mut sz,
+            24,
+        );
+        assert_eq!(written, 48);
+        let dw_type = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let btn_flags = u16::from_ne_bytes([buf[28], buf[29]]);
+        let last_x = i32::from_ne_bytes([buf[36], buf[37], buf[38], buf[39]]);
+        let last_y = i32::from_ne_bytes([buf[40], buf[41], buf[42], buf[43]]);
+        assert_eq!(dw_type, 0); // RIM_TYPEMOUSE
+        assert_eq!(btn_flags, RI_MOUSE_LEFT_BUTTON_DOWN);
+        assert_eq!((last_x, last_y), (12, -7));
+
+        // 6d. Verify SetWindowsHookExW(WH_MOUSE_LL) capture + WM_OPENDIVE_LL_DISPATCH replay.
+        let hh = SetWindowsHookExW(WH_MOUSE_LL, Some(test_ll_mouse_proc), null_mut(), 0);
+        assert!(!hh.is_null(), "SetWindowsHookExW(WH_MOUSE_LL) failed");
+        ctrl.dispatch_ll_mouse(WM_LBUTTONDOWN, expected_pt.x, expected_pt.y, 0);
+        let ll_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < ll_deadline && SEEN_LL_MOUSE_EVENTS.load(Ordering::SeqCst) == 0 {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(SEEN_LL_MOUSE_EVENTS.load(Ordering::SeqCst), 1);
+        assert_ne!(UnhookWindowsHookEx(hh), 0);
     }
 
     // 7. Detach and verify DLL unloads cleanly and restores original WndProc.

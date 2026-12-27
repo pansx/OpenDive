@@ -32,7 +32,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::protocol::{
     encode_wide_nul, now_unix_ms, SharedMapping, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT,
     DEFAULT_HEARTBEAT_MAX_AGE_MS, FLAG_ACTIVE, FLAG_UNBIND_REQUESTED, HOOK_STATUS_ERROR,
-    HOOK_STATUS_READY, HOOK_STATUS_UNLOADED,
+    HOOK_STATUS_READY, HOOK_STATUS_UNLOADED, WM_OPENDIVE_LL_DISPATCH,
 };
 
 const ATTACH_READY_TIMEOUT: Duration = Duration::from_millis(3_000);
@@ -358,6 +358,57 @@ impl BgHookController {
             .map(|m| m.state().push_raw_key(vk, scan_code, extended, key_up))
     }
 
+    /// Updates the deepest active child HWND targeted for `WindowFromPoint` / `GetFocus` spoofing.
+    pub fn set_focused_child(&self, child_hwnd: usize) {
+        if let Some(m) = &self.mapping {
+            m.state().set_focused_child(child_hwnd as u64);
+        }
+    }
+
+    /// Enqueues a synthetic Raw Input mouse event (`RAWMOUSE`) and returns the tagged
+    /// synthetic `HRAWINPUT` (`LPARAM`) for `PostMessageW(hwnd, WM_INPUT, 0, lparam)`.
+    pub fn push_raw_mouse(
+        &self,
+        us_flags: u16,
+        us_button_flags: u16,
+        us_button_data: u16,
+        last_x: i32,
+        last_y: i32,
+    ) -> Option<isize> {
+        self.mapping.as_ref().map(|m| {
+            m.state()
+                .push_raw_mouse(us_flags, us_button_flags, us_button_data, last_x, last_y)
+        })
+    }
+
+    /// Enqueues a synthetic `WH_MOUSE_LL` event and posts `WM_OPENDIVE_LL_DISPATCH` so the
+    /// target UI thread invokes any captured `WH_MOUSE_LL` hook procedures.
+    pub fn dispatch_ll_mouse(&self, wm_msg: u32, screen_x: i32, screen_y: i32, mouse_data: u32) {
+        if let Some(m) = &self.mapping {
+            let idx = m.state().push_ll_mouse(wm_msg, screen_x, screen_y, mouse_data);
+            let hwnd = self.hwnd as HWND;
+            if !hwnd.is_null() && unsafe { IsWindow(hwnd) } != 0 {
+                unsafe {
+                    PostMessageW(hwnd, WM_OPENDIVE_LL_DISPATCH, idx, 0);
+                }
+            }
+        }
+    }
+
+    /// Enqueues a synthetic `WH_KEYBOARD_LL` event and posts `WM_OPENDIVE_LL_DISPATCH` so the
+    /// target UI thread invokes any captured `WH_KEYBOARD_LL` hook procedures.
+    pub fn dispatch_ll_key(&self, wm_msg: u32, vk: u16, scan_code: u16, flags: u32) {
+        if let Some(m) = &self.mapping {
+            let idx = m.state().push_ll_key(wm_msg, vk, scan_code, flags);
+            let hwnd = self.hwnd as HWND;
+            if !hwnd.is_null() && unsafe { IsWindow(hwnd) } != 0 {
+                unsafe {
+                    PostMessageW(hwnd, WM_OPENDIVE_LL_DISPATCH, idx, 0);
+                }
+            }
+        }
+    }
+
     /// Releases all virtually held keys and mouse buttons.
     pub fn release_all(&self) {
         if let Some(m) = &self.mapping {
@@ -404,6 +455,12 @@ impl BgHookController {
                             PostMessageW(hwnd, WM_ACTIVATEAPP, 1, 0);
                             PostMessageW(hwnd, WM_ACTIVATE, WA_ACTIVE as usize, 0);
                             PostMessageW(hwnd, WM_SETFOCUS, 0, 0);
+                        }
+                    }
+                    let ch = state.focused_child() as HWND;
+                    if !ch.is_null() && ch != hwnd && unsafe { IsWindow(ch) } != 0 {
+                        unsafe {
+                            PostMessageW(ch, WM_SETFOCUS, 0, 0);
                         }
                     }
                 }

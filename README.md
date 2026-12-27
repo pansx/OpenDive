@@ -66,9 +66,9 @@ OpenDive 采用 Rust Workspace 多 Crate 架构，将主程序（`opendive`）�
                                                              ▼
                                              ┌───────────────────────────────┐
                                              │  目标 64 位进程 (opendive_hook) │
-                                             │ • 13 项 user32 MinHook 掩码    │
-                                             │   0x1FFF (焦点/光标/按键/Raw)  │
-                                             │ • WndProc 子类化消息过滤       │
+                                             │ • 16 项 user32 MinHook 掩码    │
+                                             │   0xFFFF (焦点/光标/Raw/LL钩子)│
+                                             │ • WndProc 子类化消息过滤与重放 │
                                              │ • 5s 看门狗失联自动安全卸载    │
                                              └───────────────────────────────┘
 ```
@@ -78,23 +78,24 @@ OpenDive 采用 Rust Workspace 多 Crate 架构，将主程序（`opendive`）�
 | 模式 | 画面采集 | 键鼠注入方式 | 是否注入 DLL | 典型适用目标 |
 | --- | --- | --- | --- | --- |
 | **`auto`**（推荐默认） | WGC → `PrintWindow` | 64 位进程优先 `native_hook`，32 位或无权限自动回退 `wgc_msg` | 按需自动 | 绝大多数后台窗口 |
-| **`native_hook`** | WGC → `PrintWindow` | 共享内存虚拟态 + 13 项 user32 Hook（含 `GetRawInputData`）+ `PostMessageW` / 合成 `WM_INPUT` | 是（纯用户态 x64） | DX11/DX12/OpenGL/Vulkan 游戏、DirectInput/Raw Input 游戏、失焦即暂停的桌面程序 |
+| **`native_hook`** | WGC → `PrintWindow` | 共享内存虚拟态 + 16 项 user32 Hook（含 `GetRawInputData` 键鼠、`WindowFromPoint`、`WH_MOUSE_LL`/`WH_KEYBOARD_LL`）+ `PostMessageW` / 合成 `WM_INPUT` | 是（纯用户态 x64） | DX11/DX12/OpenGL/Vulkan 游戏、Raw Input 游戏、UU 远程（`GameViewer.exe`）等远程桌面与失焦即暂停应用 |
 | **`wgc_msg`** | WGC → `PrintWindow` | 修复版 `PostMessageW`（客户区缩放、`MK_*` 掩码、硬件扫描码 `lParam`、`ClientToScreen` 滚轮） | 否（零注入） | 记事本、浏览器、Electron、常规 Win32 界面软件 |
 | **`desktop`** | GDI 全屏桌面采集 | 前台绝对坐标 `SendInput`（硬件扫描码 + UTF-16 Unicode） | 否 | 需跨多个窗口操作的整屏任务 |
 
-### 2. `native_hook` 13 项用户态 Hook 清单（`hook_mask = 0x1FFF`）
+### 2. `native_hook` 16 项用户态 Hook 清单（`hook_mask = 0xFFFF`）
 
-`opendive_hook.dll` 在目标 64 位进程内通过 MinHook 挂接 12 个 `user32.dll` API，并对目标 `HWND` 施加第 13 项 `WndProc` 子类化过滤：
+`opendive_hook.dll` 在目标 64 位进程内通过 MinHook 挂接 15 个 `user32.dll` API，并对目标 `HWND` 施加第 16 项 `WndProc` 子类化过滤与低级钩子重放：
 
 | 类别 | Hook 目标 | 作用说明 |
 | --- | --- | --- |
-| **焦点伪装** | `GetForegroundWindow`、`GetActiveWindow`、`GetFocus` | 窗口在后台被遮挡时仍向目标进程返回该 `HWND`，防止游戏自动暂停或忽略输入 |
-| **虚拟光标与剪裁** | `GetCursorPos`、`ScreenToClient`、`ClipCursor`、`GetClipCursor` | 将虚拟后台坐标映射至目标窗口客户区，隔离系统真实鼠标位置与锁屏范围 |
+| **焦点伪装** | `GetForegroundWindow`、`GetActiveWindow`、`GetFocus` | 窗口在后台被遮挡时仍向目标进程返回主 `HWND` / 最深层命中子窗口，防止游戏与远程桌面失焦忽略输入 |
+| **虚拟光标与遮挡伪装** | `GetCursorPos`、`SetCursorPos`、`ClipCursor`、`GetClipCursor`、`GetMessagePos`、`WindowFromPoint` | 将虚拟后台坐标映射至目标窗口客户区，隔离系统真实鼠标位置与锁屏范围，并在窗口被遮挡时令 `WindowFromPoint` 仍命中目标最深层子画布 |
 | **轮询按键与鼠标状态** | `GetAsyncKeyState`、`GetKeyState`、`GetKeyboardState` | 精准提供虚拟鼠标左/右/中键与 256 个虚拟键实时按下状态，适配按帧轮询引擎 |
-| **Raw Input 键盘注入** | `GetRawInputData` + `WM_INPUT` 环形队列 | 拦截通过 `RegisterRawInputDevices` 读取键盘的现代游戏，从无锁 64 槽 `raw_key_ring` 构造标准 x64 `RAWINPUT` (`RAWKEYBOARD`) 响应 |
-| **窗口消息过滤** | `WndProc` 子类化 | 拦截后台失焦通知（`WM_ACTIVATEAPP(0)`/`WM_KILLFOCUS`），在锁定期间屏蔽物理鼠键串入，同时放行 OpenDive 合成鼠标、键盘与 `WM_INPUT` 消息 |
+| **Raw Input 键鼠注入** | `GetRawInputData` + `WM_INPUT` 环形队列（`ODRI` 键盘 / `ODRM` 鼠标） | 拦截通过 `RegisterRawInputDevices` 读取键盘与鼠标的现代游戏/远程桌面，从无锁 64 槽环形队列构造标准 x64 `RAWINPUT`（`RAWKEYBOARD` 40B / `RAWMOUSE` 48B） |
+| **低级键鼠钩子代理** | `SetWindowsHookExW`、`UnhookWindowsHookEx`（`WH_MOUSE_LL` / `WH_KEYBOARD_LL`） | 锁定期间隔离真实物理键鼠不串入后台窗口，并通过 `WM_OPENDIVE_LL_DISPATCH` 在目标 UI 线程重放合成 `MSLLHOOKSTRUCT` / `KBDLLHOOKSTRUCT` 事件 |
+| **窗口消息过滤** | `WndProc` 子类化 | 拦截后台失焦通知（`WM_ACTIVATEAPP(0)`/`WM_KILLFOCUS`），在锁定期间屏蔽物理鼠键与非合成 `WM_INPUT` 串入，同时放行 OpenDive 合成消息 |
 
-> 当 `SharedBgState.flags` 的 `FLAG_ACTIVE` 位为 `0`（待命态）时，上述全部 13 项 Hook 均会在 `< 1 µs` 内直接透传给原始 Win32 函数，对目标程序零干扰。
+> 当 `SharedBgState.flags` 的 `FLAG_ACTIVE` 位为 `0`（待命态）时，上述全部 16 项 Hook 均会在 `< 1 µs` 内直接透传给原始 Win32 函数，对目标程序零干扰。
 
 ### 3. 按需锁定与自动解锁生命周期
 

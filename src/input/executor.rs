@@ -9,7 +9,11 @@ use crate::input::protocol::{
     extract_str_list, now_ntp_ms, parse_point, read_i32_any, resolve_coord, ExecOutcome,
 };
 use crate::platform::win32;
-use opendive_bg_ipc::BgHookController;
+use opendive_bg_ipc::{
+    BgHookController, MOUSE_MOVE_RELATIVE, RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN,
+    RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP,
+    RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL,
+};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,6 +37,8 @@ pub struct CommandExecutor {
     /// Current cursor position in *frame* coordinates (`0..frame_w`, `0..frame_h`)
     pub cur_x: i32,
     pub cur_y: i32,
+    /// Last virtual client coordinates sent to a bound window (for Raw Input relative deltas)
+    prev_client_pos: Option<(i32, i32)>,
     held_keys: HashSet<u16>,
     held_buttons: HashSet<String>,
     pub force_keyframe: Arc<AtomicBool>,
@@ -68,6 +74,7 @@ impl CommandExecutor {
             bg_hook: None,
             cur_x: frame_w / 2,
             cur_y: frame_h / 2,
+            prev_client_pos: None,
             held_keys: HashSet::new(),
             held_buttons: HashSet::new(),
             force_keyframe,
@@ -83,6 +90,7 @@ impl CommandExecutor {
             self.release_all();
             self.target_hwnd = next;
             self.focused_hwnd = next;
+            self.prev_client_pos = None;
         }
     }
 
@@ -560,11 +568,29 @@ impl CommandExecutor {
 
         if let Some(hwnd) = self.target_hwnd {
             let (cx, cy) = self.frame_to_client(hwnd, nx, ny);
+            let (dx, dy) = match self.prev_client_pos {
+                Some((px, py)) => (cx - px, cy - py),
+                None => (0, 0),
+            };
+            self.prev_client_pos = Some((cx, cy));
+            let (ch, lx, ly) = hit_child(hwnd, cx, cy);
             if let Some(ref hook) = self.bg_hook {
+                hook.set_focused_child(ch as usize);
                 hook.set_cursor(cx, cy);
                 hook.mark_synthetic_window();
+                if let Some(raw_lp) = hook.push_raw_mouse(MOUSE_MOVE_RELATIVE, 0, 0, dx, dy) {
+                    unsafe {
+                        win32::PostMessageW(hwnd, win32::WM_INPUT, 0, raw_lp);
+                        if ch != hwnd {
+                            win32::PostMessageW(ch, win32::WM_INPUT, 0, raw_lp);
+                        }
+                    }
+                }
+                let mut screen_pt = win32::POINT { x: cx, y: cy };
+                if unsafe { win32::ClientToScreen(hwnd, &mut screen_pt) } != 0 {
+                    hook.dispatch_ll_mouse(win32::WM_MOUSEMOVE, screen_pt.x, screen_pt.y, 0);
+                }
             }
-            let (ch, lx, ly) = hit_child(hwnd, cx, cy);
             let lp = pack_point_lparam(lx, ly);
             let wp = held_buttons_mk_mask(&self.held_buttons);
             unsafe {
@@ -646,13 +672,52 @@ impl CommandExecutor {
     fn do_scroll(&self, dx: i32, dy: i32) {
         if let Some(hwnd) = self.target_hwnd {
             let (cx, cy) = self.frame_to_client(hwnd, self.cur_x, self.cur_y);
-            if let Some(ref hook) = self.bg_hook {
-                hook.set_cursor(cx, cy);
-            }
             let (ch, lx, ly) = hit_child(hwnd, cx, cy);
             let mut screen_pt = win32::POINT { x: lx, y: ly };
             unsafe {
                 win32::ClientToScreen(ch, &mut screen_pt);
+            }
+            if let Some(ref hook) = self.bg_hook {
+                hook.set_focused_child(ch as usize);
+                hook.set_cursor(cx, cy);
+                if dy != 0 {
+                    let wheel_u16 = dy as i16 as u16;
+                    if let Some(raw_lp) =
+                        hook.push_raw_mouse(MOUSE_MOVE_RELATIVE, RI_MOUSE_WHEEL, wheel_u16, 0, 0)
+                    {
+                        unsafe {
+                            win32::PostMessageW(hwnd, win32::WM_INPUT, 0, raw_lp);
+                            if ch != hwnd {
+                                win32::PostMessageW(ch, win32::WM_INPUT, 0, raw_lp);
+                            }
+                        }
+                    }
+                    hook.dispatch_ll_mouse(
+                        win32::WM_MOUSEWHEEL,
+                        screen_pt.x,
+                        screen_pt.y,
+                        (wheel_u16 as u32) << 16,
+                    );
+                }
+                if dx != 0 {
+                    let wheel_u16 = dx as i16 as u16;
+                    if let Some(raw_lp) =
+                        hook.push_raw_mouse(MOUSE_MOVE_RELATIVE, RI_MOUSE_HWHEEL, wheel_u16, 0, 0)
+                    {
+                        unsafe {
+                            win32::PostMessageW(hwnd, win32::WM_INPUT, 0, raw_lp);
+                            if ch != hwnd {
+                                win32::PostMessageW(ch, win32::WM_INPUT, 0, raw_lp);
+                            }
+                        }
+                    }
+                    hook.dispatch_ll_mouse(
+                        win32::WM_MOUSEHWHEEL,
+                        screen_pt.x,
+                        screen_pt.y,
+                        (wheel_u16 as u32) << 16,
+                    );
+                }
             }
             let lp = pack_point_lparam(screen_pt.x, screen_pt.y);
             let mk = held_buttons_mk_mask(&self.held_buttons) & 0xFFFF;
@@ -710,25 +775,62 @@ impl CommandExecutor {
         }
         if let Some(hwnd) = self.target_hwnd {
             let (cx, cy) = self.frame_to_client(hwnd, self.cur_x, self.cur_y);
-            if let Some(ref hook) = self.bg_hook {
-                hook.set_cursor(cx, cy);
-                let _ = hook.set_mouse_button(button, down);
-                hook.mark_synthetic_window();
-            }
             let (ch, lx, ly) = hit_child(hwnd, cx, cy);
             if down {
                 self.focused_hwnd = Some(ch);
             }
             let lp = pack_point_lparam(lx, ly);
             let base_mk = held_buttons_mk_mask(&self.held_buttons);
-            let (msg, wp) = match (button, down) {
-                ("right", true) => (win32::WM_RBUTTONDOWN, base_mk | win32::MK_RBUTTON),
-                ("right", false) => (win32::WM_RBUTTONUP, base_mk & !win32::MK_RBUTTON),
-                ("middle", true) => (win32::WM_MBUTTONDOWN, base_mk | win32::MK_MBUTTON),
-                ("middle", false) => (win32::WM_MBUTTONUP, base_mk & !win32::MK_MBUTTON),
-                (_, true) => (win32::WM_LBUTTONDOWN, base_mk | win32::MK_LBUTTON),
-                (_, false) => (win32::WM_LBUTTONUP, base_mk & !win32::MK_LBUTTON),
+            let (msg, wp, ri_btn) = match (button, down) {
+                ("right", true) => (
+                    win32::WM_RBUTTONDOWN,
+                    base_mk | win32::MK_RBUTTON,
+                    RI_MOUSE_RIGHT_BUTTON_DOWN,
+                ),
+                ("right", false) => (
+                    win32::WM_RBUTTONUP,
+                    base_mk & !win32::MK_RBUTTON,
+                    RI_MOUSE_RIGHT_BUTTON_UP,
+                ),
+                ("middle", true) => (
+                    win32::WM_MBUTTONDOWN,
+                    base_mk | win32::MK_MBUTTON,
+                    RI_MOUSE_MIDDLE_BUTTON_DOWN,
+                ),
+                ("middle", false) => (
+                    win32::WM_MBUTTONUP,
+                    base_mk & !win32::MK_MBUTTON,
+                    RI_MOUSE_MIDDLE_BUTTON_UP,
+                ),
+                (_, true) => (
+                    win32::WM_LBUTTONDOWN,
+                    base_mk | win32::MK_LBUTTON,
+                    RI_MOUSE_LEFT_BUTTON_DOWN,
+                ),
+                (_, false) => (
+                    win32::WM_LBUTTONUP,
+                    base_mk & !win32::MK_LBUTTON,
+                    RI_MOUSE_LEFT_BUTTON_UP,
+                ),
             };
+            if let Some(ref hook) = self.bg_hook {
+                hook.set_focused_child(ch as usize);
+                hook.set_cursor(cx, cy);
+                let _ = hook.set_mouse_button(button, down);
+                hook.mark_synthetic_window();
+                if let Some(raw_lp) = hook.push_raw_mouse(MOUSE_MOVE_RELATIVE, ri_btn, 0, 0, 0) {
+                    unsafe {
+                        win32::PostMessageW(hwnd, win32::WM_INPUT, 0, raw_lp);
+                        if ch != hwnd {
+                            win32::PostMessageW(ch, win32::WM_INPUT, 0, raw_lp);
+                        }
+                    }
+                }
+                let mut screen_pt = win32::POINT { x: cx, y: cy };
+                if unsafe { win32::ClientToScreen(hwnd, &mut screen_pt) } != 0 {
+                    hook.dispatch_ll_mouse(msg, screen_pt.x, screen_pt.y, 0);
+                }
+            }
             unsafe {
                 win32::PostMessageW(ch, msg, wp, lp);
             }
@@ -845,20 +947,31 @@ impl CommandExecutor {
         if let Some(dst) = self.focused_hwnd.or(self.target_hwnd) {
             let scan = unsafe { win32::MapVirtualKeyW(vk as u32, win32::MAPVK_VK_TO_VSC) };
             let ext = is_extended_vk(vk);
+            let msg = if key_up {
+                win32::WM_KEYUP
+            } else {
+                win32::WM_KEYDOWN
+            };
             if let Some(ref hook) = self.bg_hook {
                 hook.set_key(vk, !key_up);
                 if let Some(raw_lp) = hook.push_raw_key(vk, (scan & 0xFF) as u16, ext, key_up) {
                     let root_hwnd = self.target_hwnd.unwrap_or(dst);
                     unsafe {
                         win32::PostMessageW(root_hwnd, win32::WM_INPUT, 0, raw_lp);
+                        if dst != root_hwnd {
+                            win32::PostMessageW(dst, win32::WM_INPUT, 0, raw_lp);
+                        }
                     }
                 }
+                let mut ll_flags: u32 = 0;
+                if ext {
+                    ll_flags |= 0x01; // LLKHF_EXTENDED
+                }
+                if key_up {
+                    ll_flags |= 0x80; // LLKHF_UP
+                }
+                hook.dispatch_ll_key(msg, vk, (scan & 0xFF) as u16, ll_flags);
             }
-            let msg = if key_up {
-                win32::WM_KEYUP
-            } else {
-                win32::WM_KEYDOWN
-            };
             let lp = build_key_lparam(scan, ext, key_up);
             unsafe {
                 win32::PostMessageW(dst, msg, vk as usize, lp);

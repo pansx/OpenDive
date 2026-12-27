@@ -2,21 +2,25 @@
 
 use std::ffi::{c_void, CStr};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
 
 use minhook::MinHook;
 use opendive_bg_ipc::{
-    decode_synthetic_raw_input, SharedBgState, FLAG_FAKE_ACTIVE, FLAG_LOCK_CURSOR, FLAG_LOCK_KEYS,
-    HOOK_BIT_CLIP_CURSOR, HOOK_BIT_GET_ACTIVE_WINDOW, HOOK_BIT_GET_ASYNC_KEY_STATE,
-    HOOK_BIT_GET_CLIP_CURSOR, HOOK_BIT_GET_CURSOR_POS, HOOK_BIT_GET_FOCUS,
-    HOOK_BIT_GET_FOREGROUND_WINDOW, HOOK_BIT_GET_KEYBOARD_STATE, HOOK_BIT_GET_KEY_STATE,
-    HOOK_BIT_GET_MESSAGE_POS, HOOK_BIT_GET_RAW_INPUT_DATA, HOOK_BIT_SET_CURSOR_POS,
+    decode_synthetic_raw_input, decode_synthetic_raw_mouse, SharedBgState, FLAG_BLOCK_PHYS_MOUSE,
+    FLAG_FAKE_ACTIVE, FLAG_LOCK_CURSOR, FLAG_LOCK_KEYS, HOOK_BIT_CLIP_CURSOR,
+    HOOK_BIT_GET_ACTIVE_WINDOW, HOOK_BIT_GET_ASYNC_KEY_STATE, HOOK_BIT_GET_CLIP_CURSOR,
+    HOOK_BIT_GET_CURSOR_POS, HOOK_BIT_GET_FOCUS, HOOK_BIT_GET_FOREGROUND_WINDOW,
+    HOOK_BIT_GET_KEYBOARD_STATE, HOOK_BIT_GET_KEY_STATE, HOOK_BIT_GET_MESSAGE_POS,
+    HOOK_BIT_GET_RAW_INPUT_DATA, HOOK_BIT_SET_CURSOR_POS, HOOK_BIT_SET_WINDOWS_HOOK_EX,
+    HOOK_BIT_UNHOOK_WINDOWS_HOOK_EX, HOOK_BIT_WINDOW_FROM_POINT, LL_KIND_KEYBOARD, LL_KIND_MOUSE,
 };
-use windows_sys::Win32::Foundation::{BOOL, HWND, POINT, RECT};
-use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+use windows_sys::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_CAPITAL, VK_NUMLOCK, VK_SCROLL};
-use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, GetClientRect, IsWindow, HHOOK,
+};
 
 use crate::{active_state_for, InFlightGuard};
 
@@ -32,12 +36,23 @@ type FnGetAsyncKeyState = unsafe extern "system" fn(i32) -> i16;
 type FnGetKeyState = unsafe extern "system" fn(i32) -> i16;
 type FnGetKeyboardState = unsafe extern "system" fn(*mut u8) -> BOOL;
 type FnGetRawInputData = unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut u32, u32) -> u32;
+type FnWindowFromPoint = unsafe extern "system" fn(POINT) -> HWND;
+type FnHookProc = unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT;
+type FnSetWindowsHookExW = unsafe extern "system" fn(i32, *mut c_void, HINSTANCE, u32) -> HHOOK;
+type FnUnhookWindowsHookEx = unsafe extern "system" fn(HHOOK) -> BOOL;
 
 const RID_INPUT: u32 = 0x1000_0003;
 const RID_HEADER: u32 = 0x1000_0005;
+const RIM_TYPEMOUSE: u32 = 0;
 const RIM_TYPEKEYBOARD: u32 = 1;
 const RAWINPUT_HEADER_SIZE_X64: u32 = 24;
 const RAWINPUT_KEYBOARD_SIZE_X64: u32 = 40;
+const RAWINPUT_MOUSE_SIZE_X64: u32 = 48;
+
+const WH_KEYBOARD_LL: i32 = 13;
+const WH_MOUSE_LL: i32 = 14;
+const HC_ACTION: i32 = 0;
+const MAX_CAPTURED_LL_HOOKS: usize = 8;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -66,6 +81,75 @@ struct RawInputKeyboardAbi {
     keyboard: RawKeyboardAbi,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawMouseAbi {
+    us_flags: u16,
+    _pad: u16,
+    us_button_flags: u16,
+    us_button_data: u16,
+    ul_raw_buttons: u32,
+    last_x: i32,
+    last_y: i32,
+    ul_extra_information: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawInputMouseAbi {
+    header: RawInputHeaderAbi,
+    mouse: RawMouseAbi,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MsLlHookStructAbi {
+    pt: POINT,
+    mouse_data: u32,
+    flags: u32,
+    time: u32,
+    extra_info: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KbdLlHookStructAbi {
+    vk_code: u32,
+    scan_code: u32,
+    flags: u32,
+    time: u32,
+    extra_info: usize,
+}
+
+struct CapturedLlHookSlot {
+    hhook: AtomicPtr<c_void>,
+    id_hook: AtomicI32,
+    orig_proc: AtomicPtr<c_void>,
+    hmod: AtomicPtr<c_void>,
+}
+
+impl CapturedLlHookSlot {
+    const fn empty() -> Self {
+        Self {
+            hhook: AtomicPtr::new(null_mut()),
+            id_hook: AtomicI32::new(0),
+            orig_proc: AtomicPtr::new(null_mut()),
+            hmod: AtomicPtr::new(null_mut()),
+        }
+    }
+}
+
+static CAPTURED_LL_HOOKS: [CapturedLlHookSlot; MAX_CAPTURED_LL_HOOKS] = [
+    CapturedLlHookSlot::empty(),
+    CapturedLlHookSlot::empty(),
+    CapturedLlHookSlot::empty(),
+    CapturedLlHookSlot::empty(),
+    CapturedLlHookSlot::empty(),
+    CapturedLlHookSlot::empty(),
+    CapturedLlHookSlot::empty(),
+    CapturedLlHookSlot::empty(),
+];
+
 static ORIG_GET_FOREGROUND_WINDOW: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIG_GET_ACTIVE_WINDOW: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIG_GET_FOCUS: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
@@ -78,6 +162,9 @@ static ORIG_GET_ASYNC_KEY_STATE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIG_GET_KEY_STATE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIG_GET_KEYBOARD_STATE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIG_GET_RAW_INPUT_DATA: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static ORIG_WINDOW_FROM_POINT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static ORIG_SET_WINDOWS_HOOK_EX_W: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static ORIG_UNHOOK_WINDOWS_HOOK_EX: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
 /// Tracks all installed MinHook target addresses for clean teardown.
 pub(crate) struct InstalledHooks {
@@ -86,6 +173,21 @@ pub(crate) struct InstalledHooks {
 
 impl InstalledHooks {
     pub(crate) fn uninstall(self) {
+        // Before unloading the DLL, safely unhook any low-level proxy hooks we installed so the
+        // OS never invokes a dangling callback into unmapped DLL pages.
+        let orig_unhook = ORIG_UNHOOK_WINDOWS_HOOK_EX.load(Ordering::Acquire);
+        for slot in &CAPTURED_LL_HOOKS {
+            let hh = slot.hhook.swap(null_mut(), Ordering::AcqRel);
+            slot.orig_proc.store(null_mut(), Ordering::Release);
+            slot.id_hook.store(0, Ordering::Release);
+            slot.hmod.store(null_mut(), Ordering::Release);
+            if !hh.is_null() && !orig_unhook.is_null() {
+                unsafe {
+                    let f: FnUnhookWindowsHookEx = std::mem::transmute(orig_unhook);
+                    let _ = f(hh as HHOOK);
+                }
+            }
+        }
         if self.targets.is_empty() {
             return;
         }
@@ -184,6 +286,24 @@ pub(crate) fn install_all() -> (InstalledHooks, u32) {
             detour_get_raw_input_data as *const () as *mut c_void,
             &ORIG_GET_RAW_INPUT_DATA,
             HOOK_BIT_GET_RAW_INPUT_DATA,
+        ),
+        (
+            c"WindowFromPoint",
+            detour_window_from_point as *const () as *mut c_void,
+            &ORIG_WINDOW_FROM_POINT,
+            HOOK_BIT_WINDOW_FROM_POINT,
+        ),
+        (
+            c"SetWindowsHookExW",
+            detour_set_windows_hook_ex_w as *const () as *mut c_void,
+            &ORIG_SET_WINDOWS_HOOK_EX_W,
+            HOOK_BIT_SET_WINDOWS_HOOK_EX,
+        ),
+        (
+            c"UnhookWindowsHookEx",
+            detour_unhook_windows_hook_ex as *const () as *mut c_void,
+            &ORIG_UNHOOK_WINDOWS_HOOK_EX,
+            HOOK_BIT_UNHOOK_WINDOWS_HOOK_EX,
         ),
     ];
 
@@ -320,6 +440,10 @@ unsafe extern "system" fn detour_get_active_window() -> HWND {
 unsafe extern "system" fn detour_get_focus() -> HWND {
     let _guard = InFlightGuard::enter();
     if let Some(state) = active_state_for(FLAG_FAKE_ACTIVE) {
+        let ch = state.focused_child() as HWND;
+        if !ch.is_null() && IsWindow(ch) != 0 {
+            return ch;
+        }
         let hwnd = state.bound_hwnd.load(Ordering::Acquire) as HWND;
         if !hwnd.is_null() {
             return hwnd;
@@ -573,6 +697,61 @@ unsafe extern "system" fn detour_get_raw_input_data(
         return u32::MAX;
     }
 
+    if let Some(slot_idx) = decode_synthetic_raw_mouse(h_raw_input as isize) {
+        if let Some(state) = active_state_for(FLAG_LOCK_CURSOR) {
+            if pcb_size.is_null() || cb_size_header != RAWINPUT_HEADER_SIZE_X64 {
+                return u32::MAX;
+            }
+            let Some((us_flags, us_button_flags, us_button_data, last_x, last_y)) =
+                state.read_raw_mouse(slot_idx)
+            else {
+                return u32::MAX;
+            };
+            let needed = match ui_command {
+                RID_HEADER => RAWINPUT_HEADER_SIZE_X64,
+                RID_INPUT => RAWINPUT_MOUSE_SIZE_X64,
+                _ => return u32::MAX,
+            };
+            if p_data.is_null() {
+                *pcb_size = needed;
+                return 0;
+            }
+            let cap = *pcb_size;
+            if cap < needed {
+                *pcb_size = needed;
+                return u32::MAX;
+            }
+            let header = RawInputHeaderAbi {
+                dw_type: RIM_TYPEMOUSE,
+                dw_size: RAWINPUT_MOUSE_SIZE_X64,
+                h_device: 0x0001_0002usize,
+                w_param: 0, // RIM_INPUT
+            };
+            if ui_command == RID_HEADER {
+                std::ptr::write_unaligned(p_data as *mut RawInputHeaderAbi, header);
+                *pcb_size = RAWINPUT_HEADER_SIZE_X64;
+                return RAWINPUT_HEADER_SIZE_X64;
+            }
+            let packet = RawInputMouseAbi {
+                header,
+                mouse: RawMouseAbi {
+                    us_flags,
+                    _pad: 0,
+                    us_button_flags,
+                    us_button_data,
+                    ul_raw_buttons: 0,
+                    last_x,
+                    last_y,
+                    ul_extra_information: 0,
+                },
+            };
+            std::ptr::write_unaligned(p_data as *mut RawInputMouseAbi, packet);
+            *pcb_size = RAWINPUT_MOUSE_SIZE_X64;
+            return RAWINPUT_MOUSE_SIZE_X64;
+        }
+        return u32::MAX;
+    }
+
     let orig = ORIG_GET_RAW_INPUT_DATA.load(Ordering::Acquire);
     if !orig.is_null() {
         let f: FnGetRawInputData = std::mem::transmute(orig);
@@ -582,10 +761,232 @@ unsafe extern "system" fn detour_get_raw_input_data(
     }
 }
 
+// ============================================================================
+// WindowFromPoint spoof (defeats background occlusion checks in Qt5 / remote viewers)
+// ============================================================================
+
+unsafe extern "system" fn detour_window_from_point(pt: POINT) -> HWND {
+    let _guard = InFlightGuard::enter();
+    if let Some(state) = active_state_for(FLAG_LOCK_CURSOR) {
+        let bound = state.bound_hwnd.load(Ordering::Acquire) as HWND;
+        if !bound.is_null() && IsWindow(bound) != 0 {
+            let mut client_pt = pt;
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if ScreenToClient(bound, &mut client_pt) != 0
+                && GetClientRect(bound, &mut rc) != 0
+                && client_pt.x >= rc.left
+                && client_pt.x < rc.right
+                && client_pt.y >= rc.top
+                && client_pt.y < rc.bottom
+            {
+                let ch = state.focused_child() as HWND;
+                if !ch.is_null() && IsWindow(ch) != 0 {
+                    return ch;
+                }
+                return bound;
+            }
+        }
+    }
+    let orig = ORIG_WINDOW_FROM_POINT.load(Ordering::Acquire);
+    if !orig.is_null() {
+        let f: FnWindowFromPoint = std::mem::transmute(orig);
+        f(pt)
+    } else {
+        null_mut()
+    }
+}
+
+// ============================================================================
+// Low-level Windows Hook (WH_MOUSE_LL / WH_KEYBOARD_LL) interception & synthetic dispatch
+// ============================================================================
+
+unsafe extern "system" fn ll_mouse_proxy(n_code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let _guard = InFlightGuard::enter();
+    // While actively locked, isolate physical mouse events from reaching the background target.
+    if active_state_for(FLAG_BLOCK_PHYS_MOUSE).is_some() {
+        return CallNextHookEx(null_mut(), n_code, wparam, lparam);
+    }
+    let mut called = false;
+    let mut last_res: LRESULT = 0;
+    for slot in &CAPTURED_LL_HOOKS {
+        if slot.id_hook.load(Ordering::Acquire) == WH_MOUSE_LL {
+            let proc = slot.orig_proc.load(Ordering::Acquire);
+            if !proc.is_null() {
+                called = true;
+                let f: FnHookProc = std::mem::transmute(proc);
+                last_res = f(n_code, wparam, lparam);
+                if last_res != 0 {
+                    return last_res;
+                }
+            }
+        }
+    }
+    if called {
+        last_res
+    } else {
+        CallNextHookEx(null_mut(), n_code, wparam, lparam)
+    }
+}
+
+unsafe extern "system" fn ll_keyboard_proxy(n_code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let _guard = InFlightGuard::enter();
+    if active_state_for(FLAG_LOCK_KEYS).is_some() {
+        return CallNextHookEx(null_mut(), n_code, wparam, lparam);
+    }
+    let mut called = false;
+    let mut last_res: LRESULT = 0;
+    for slot in &CAPTURED_LL_HOOKS {
+        if slot.id_hook.load(Ordering::Acquire) == WH_KEYBOARD_LL {
+            let proc = slot.orig_proc.load(Ordering::Acquire);
+            if !proc.is_null() {
+                called = true;
+                let f: FnHookProc = std::mem::transmute(proc);
+                last_res = f(n_code, wparam, lparam);
+                if last_res != 0 {
+                    return last_res;
+                }
+            }
+        }
+    }
+    if called {
+        last_res
+    } else {
+        CallNextHookEx(null_mut(), n_code, wparam, lparam)
+    }
+}
+
+unsafe extern "system" fn detour_set_windows_hook_ex_w(
+    id_hook: i32,
+    lpfn: *mut c_void,
+    hmod: HINSTANCE,
+    dw_thread_id: u32,
+) -> HHOOK {
+    let _guard = InFlightGuard::enter();
+    let orig = ORIG_SET_WINDOWS_HOOK_EX_W.load(Ordering::Acquire);
+    if orig.is_null() {
+        return null_mut();
+    }
+    let f: FnSetWindowsHookExW = std::mem::transmute(orig);
+
+    if (id_hook == WH_MOUSE_LL || id_hook == WH_KEYBOARD_LL) && !lpfn.is_null() {
+        let proxy = if id_hook == WH_MOUSE_LL {
+            ll_mouse_proxy as *const () as *mut c_void
+        } else {
+            ll_keyboard_proxy as *const () as *mut c_void
+        };
+        let hh = f(id_hook, proxy, hmod, dw_thread_id);
+        if !hh.is_null() {
+            for slot in &CAPTURED_LL_HOOKS {
+                if slot
+                    .hhook
+                    .compare_exchange(null_mut(), hh as *mut c_void, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    slot.orig_proc.store(lpfn, Ordering::Release);
+                    slot.hmod.store(hmod as *mut c_void, Ordering::Release);
+                    slot.id_hook.store(id_hook, Ordering::Release);
+                    break;
+                }
+            }
+        }
+        return hh;
+    }
+
+    f(id_hook, lpfn, hmod, dw_thread_id)
+}
+
+unsafe extern "system" fn detour_unhook_windows_hook_ex(hhk: HHOOK) -> BOOL {
+    let _guard = InFlightGuard::enter();
+    if !hhk.is_null() {
+        for slot in &CAPTURED_LL_HOOKS {
+            if slot
+                .hhook
+                .compare_exchange(hhk as *mut c_void, null_mut(), Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                slot.orig_proc.store(null_mut(), Ordering::Release);
+                slot.id_hook.store(0, Ordering::Release);
+                slot.hmod.store(null_mut(), Ordering::Release);
+                break;
+            }
+        }
+    }
+    let orig = ORIG_UNHOOK_WINDOWS_HOOK_EX.load(Ordering::Acquire);
+    if !orig.is_null() {
+        let f: FnUnhookWindowsHookEx = std::mem::transmute(orig);
+        f(hhk)
+    } else {
+        0
+    }
+}
+
+/// Invoked on the target window's UI thread when `WM_OPENDIVE_LL_DISPATCH` arrives.
+/// Replays synthetic mouse/keyboard events into any captured `WH_MOUSE_LL` / `WH_KEYBOARD_LL`
+/// callbacks registered by the target process.
+pub(crate) unsafe fn dispatch_ll_event(state: &SharedBgState, slot_idx: usize) {
+    let Some((kind, wparam, x, y, mouse_data, vk, scan_code, flags)) =
+        state.read_ll_event(slot_idx)
+    else {
+        return;
+    };
+    if kind == LL_KIND_MOUSE {
+        let mut info = MsLlHookStructAbi {
+            pt: POINT { x, y },
+            mouse_data,
+            flags,
+            time: 0,
+            extra_info: 0,
+        };
+        let lp = (&mut info as *mut MsLlHookStructAbi) as LPARAM;
+        for slot in &CAPTURED_LL_HOOKS {
+            if slot.id_hook.load(Ordering::Acquire) == WH_MOUSE_LL {
+                let proc = slot.orig_proc.load(Ordering::Acquire);
+                if !proc.is_null() {
+                    let f: FnHookProc = std::mem::transmute(proc);
+                    let _ = f(HC_ACTION, wparam as WPARAM, lp);
+                }
+            }
+        }
+    } else if kind == LL_KIND_KEYBOARD {
+        let mut info = KbdLlHookStructAbi {
+            vk_code: vk,
+            scan_code,
+            flags,
+            time: 0,
+            extra_info: 0,
+        };
+        let lp = (&mut info as *mut KbdLlHookStructAbi) as LPARAM;
+        for slot in &CAPTURED_LL_HOOKS {
+            if slot.id_hook.load(Ordering::Acquire) == WH_KEYBOARD_LL {
+                let proc = slot.orig_proc.load(Ordering::Acquire);
+                if !proc.is_null() {
+                    let f: FnHookProc = std::mem::transmute(proc);
+                    let _ = f(HC_ACTION, wparam as WPARAM, lp);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use opendive_bg_ipc::{SharedMapping, BTN_LEFT, FLAG_ACTIVE, FLAG_LOCK_KEYS};
+
+    #[test]
+    fn raw_input_abi_sizes_match_win32_x64() {
+        assert_eq!(std::mem::size_of::<RawInputHeaderAbi>(), RAWINPUT_HEADER_SIZE_X64 as usize);
+        assert_eq!(std::mem::size_of::<RawInputKeyboardAbi>(), RAWINPUT_KEYBOARD_SIZE_X64 as usize);
+        assert_eq!(std::mem::size_of::<RawMouseAbi>(), 24);
+        assert_eq!(std::mem::size_of::<RawInputMouseAbi>(), RAWINPUT_MOUSE_SIZE_X64 as usize);
+        assert_eq!(std::mem::size_of::<MsLlHookStructAbi>(), 32);
+        assert_eq!(std::mem::size_of::<KbdLlHookStructAbi>(), 24);
+    }
 
     #[test]
     fn pack_point_preserves_signed_coordinates() {

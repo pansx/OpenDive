@@ -45,7 +45,9 @@ pub fn hit_child(root: win32::HWND, cx: i32, cy: i32) -> (win32::HWND, i32, i32)
             && ctx.sy < r.bottom
         {
             let area = (r.right - r.left) as i64 * (r.bottom - r.top) as i64;
-            if area > 0 && area < ctx.best_area {
+            // Use `<=` because `EnumChildWindows` visits parents before deeper nested children;
+            // apps like Qt5/GameViewer often wrap a render canvas in multiple identical-size child windows.
+            if area > 0 && area <= ctx.best_area {
                 let mut child_pt = win32::POINT {
                     x: ctx.sx,
                     y: ctx.sy,

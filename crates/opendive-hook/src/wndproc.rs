@@ -5,8 +5,8 @@ use std::ptr::null_mut;
 use std::sync::atomic::{AtomicIsize, AtomicPtr, Ordering};
 
 use opendive_bg_ipc::{
-    decode_synthetic_raw_input, SharedBgState, FLAG_BLOCK_PHYS_MOUSE, FLAG_FAKE_ACTIVE,
-    FLAG_LOCK_KEYS,
+    decode_synthetic_raw_input, decode_synthetic_raw_mouse, SharedBgState, FLAG_BLOCK_PHYS_MOUSE,
+    FLAG_FAKE_ACTIVE, FLAG_LOCK_KEYS, WM_OPENDIVE_LL_DISPATCH,
 };
 use windows_sys::Win32::Foundation::{GetLastError, SetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -131,6 +131,13 @@ unsafe extern "system" fn hook_wndproc(
         // Restore original WndProc before final destruction completes.
         uninstall();
     } else {
+        if msg == WM_OPENDIVE_LL_DISPATCH {
+            if let Some(state) = active_state_for(FLAG_FAKE_ACTIVE) {
+                crate::hooks::dispatch_ll_event(state, wparam);
+            }
+            return 0;
+        }
+
         if active_state_for(FLAG_FAKE_ACTIVE).is_some() && should_swallow_focus_loss(msg, wparam) {
             return 0;
         }
@@ -141,9 +148,12 @@ unsafe extern "system" fn hook_wndproc(
             }
         }
 
-        // Allow OpenDive synthetic WM_INPUT keyboard events through; drop physical background
-        // RIDEV_INPUTSINK WM_INPUT so user typing in other apps never leaks into the bound window.
-        if msg == WM_INPUT && decode_synthetic_raw_input(lparam).is_none() {
+        // Allow OpenDive synthetic WM_INPUT keyboard & mouse events through; drop physical
+        // background RIDEV_INPUTSINK WM_INPUT so user activity in other apps never leaks in.
+        if msg == WM_INPUT
+            && decode_synthetic_raw_input(lparam).is_none()
+            && decode_synthetic_raw_mouse(lparam).is_none()
+        {
             if active_state_for(FLAG_LOCK_KEYS).is_some()
                 || active_state_for(FLAG_BLOCK_PHYS_MOUSE).is_some()
             {
