@@ -10,6 +10,14 @@ import sys
 import time
 import traceback
 
+# Force UTF-8 on stdio so Chinese Windows (cp936/GBK default) never corrupts JSON protocol frames.
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
 # Keep protocol stdout strictly clean; redirect library prints/logs to stderr.
 _PROTO_OUT = sys.stdout
 sys.stdout = sys.stderr

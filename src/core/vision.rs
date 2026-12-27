@@ -579,6 +579,8 @@ impl OcrWorkerPool {
         let mut child = Command::new(&py)
             .arg("-u")
             .arg(&self.script_path)
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -645,12 +647,19 @@ impl OcrWorkerPool {
 
             let mut resp_line = String::new();
             match proc.stdout.read_line(&mut resp_line) {
-                Ok(0) | Err(_) => {
+                Ok(0) => {
                     *guard = None;
                     if attempt == 0 {
                         continue;
                     }
                     return Err("OCR worker closed stdout unexpectedly".to_string());
+                }
+                Err(e) => {
+                    *guard = None;
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(format!("Failed reading OCR worker stdout: {}", e));
                 }
                 Ok(_) => {
                     let v: Value = serde_json::from_str(&resp_line)
