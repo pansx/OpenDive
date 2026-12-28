@@ -3215,6 +3215,47 @@
       windowsList: [],
     };
 
+    const previewState = {
+      step: 'pick',           // 'pick' | 'mode'
+      selectedWin: null,      // WindowInfo chosen in step 1
+      activeMode: 'wgc_msg',  // 'desktop' | 'wgc_msg' | 'native_hook'
+      initialBinding: null,   // snapshot of session target before entering mode step (for cancel rollback)
+      confirmed: false,
+      loopGen: 0,
+      abortCtrl: null,
+      origW: 1280,
+      origH: 720,
+      frameW: 960,
+      frameH: 540,
+      dispW: 960,
+      dispH: 540,
+      fpsCount: 0,
+      fpsWindowStart: 0,
+      ws: null,
+      wsReqId: 1,
+      heldKeys: new Set(),
+      heldMouseBtn: null,
+      mouseDownAt: 0,
+      lastMoveSentAt: 0,
+    };
+
+    const WATCH_SESSIONS_KEY = 'opendive_watch_sessions';
+    const WATCH_EXPANDED_KEY = 'opendive_watch_expanded';
+    const watchState = {
+      sessions: {},
+      expanded: localStorage.getItem(WATCH_EXPANDED_KEY) === '1',
+      activeConvId: null,
+      loopGen: 0,
+      abortCtrl: null,
+      fpsCount: 0,
+      fpsWindowStart: 0,
+      lastSource: '',
+    };
+    try {
+      const savedWatch = JSON.parse(localStorage.getItem(WATCH_SESSIONS_KEY) || '{}');
+      if (savedWatch && typeof savedWatch === 'object') watchState.sessions = savedWatch;
+    } catch {}
+
     // ===== Toast =====
     let toastTimer = null;
     function showToast(msg) {
@@ -4560,30 +4601,6 @@
     });
 
     // ===== Target Window Picker & Live Mode Test Sandbox =====
-    const previewState = {
-      step: 'pick',           // 'pick' | 'mode'
-      selectedWin: null,      // WindowInfo chosen in step 1
-      activeMode: 'wgc_msg',  // 'desktop' | 'wgc_msg' | 'native_hook'
-      initialBinding: null,   // snapshot of session target before entering mode step (for cancel rollback)
-      confirmed: false,
-      loopGen: 0,
-      abortCtrl: null,
-      origW: 1280,
-      origH: 720,
-      frameW: 960,
-      frameH: 540,
-      dispW: 960,
-      dispH: 540,
-      fpsCount: 0,
-      fpsWindowStart: 0,
-      ws: null,
-      wsReqId: 1,
-      heldKeys: new Set(),
-      heldMouseBtn: null,
-      mouseDownAt: 0,
-      lastMoveSentAt: 0,
-    };
-
     function getDialogTargetStatus() {
       const cid = state.targetDialogConvId || state.conversationId;
       return (cid && state.sessionTargets?.[cid]) || (cid === state.conversationId ? state.targetStatus : null);
@@ -5440,23 +5457,6 @@
     $('btn-unbind-target').addEventListener('click', () => unbindTargetFor(state.targetDialogConvId));
 
     // ===== Pure Read-Only Observation Mode (Watch Stage Above Chat) =====
-    const WATCH_SESSIONS_KEY = 'opendive_watch_sessions';
-    const WATCH_EXPANDED_KEY = 'opendive_watch_expanded';
-    const watchState = {
-      sessions: {},
-      expanded: localStorage.getItem(WATCH_EXPANDED_KEY) === '1',
-      activeConvId: null,
-      loopGen: 0,
-      abortCtrl: null,
-      fpsCount: 0,
-      fpsWindowStart: 0,
-      lastSource: '',
-    };
-    try {
-      const saved = JSON.parse(localStorage.getItem(WATCH_SESSIONS_KEY) || '{}');
-      if (saved && typeof saved === 'object') watchState.sessions = saved;
-    } catch {}
-
     function saveWatchSessions() {
       try { localStorage.setItem(WATCH_SESSIONS_KEY, JSON.stringify(watchState.sessions)); } catch {}
     }
