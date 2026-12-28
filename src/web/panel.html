@@ -720,6 +720,154 @@
       flex-shrink: 0;
     }
 
+    /* Watch Mode Toggle (Target Dialog) & Pure Read-Only Live Stage (Above Chat) */
+    .watch-mode-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 30px;
+      padding: 0 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg-subtle);
+      color: var(--text-2);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      user-select: none;
+      transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+    }
+    .watch-mode-toggle:hover {
+      border-color: var(--border-strong);
+      color: var(--text);
+    }
+    .watch-mode-toggle input {
+      margin: 0;
+      accent-color: var(--ok);
+      cursor: pointer;
+    }
+    .watch-mode-toggle .watch-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--muted);
+      flex-shrink: 0;
+    }
+    .watch-mode-toggle.checked {
+      background: var(--ok-soft);
+      border-color: var(--ok);
+      color: var(--ok);
+    }
+    .watch-mode-toggle.checked .watch-dot {
+      background: var(--ok);
+      box-shadow: 0 0 0 3px var(--ok-soft);
+    }
+
+    .chat-watch-stage {
+      flex: 0 0 auto;
+      background: var(--bg-elevated);
+      border-bottom: 1px solid var(--border);
+      padding: 8px 16px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .chat-watch-stage[hidden] {
+      display: none !important;
+    }
+    .chat-watch-bar {
+      max-width: 920px;
+      width: 100%;
+      margin: 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      min-width: 0;
+    }
+    .chat-watch-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      flex: 1;
+    }
+    .watch-live-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--warn);
+      flex-shrink: 0;
+    }
+    .watch-live-dot.live {
+      background: var(--ok);
+      box-shadow: 0 0 0 3px var(--ok-soft);
+    }
+    .chat-watch-badge {
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      color: var(--text);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .chat-watch-badge.live {
+      background: var(--ok-soft);
+      border-color: var(--ok);
+      color: var(--ok);
+    }
+    .chat-watch-fps {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .chat-watch-action {
+      font-size: 12px;
+      color: var(--text-2);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
+    }
+    .chat-watch-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .chat-watch-canvas-wrap {
+      position: relative;
+      max-width: 920px;
+      width: 100%;
+      margin: 0 auto;
+      height: 270px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: #080b12;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      user-select: none;
+    }
+    .chat-watch-stage.expanded .chat-watch-canvas-wrap {
+      height: min(48vh, 460px);
+    }
+    #chat-watch-canvas {
+      max-width: 100%;
+      max-height: 100%;
+      width: auto;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+      pointer-events: none;
+    }
+
     /* Chat Messages Area */
     .chat-scroll {
       flex: 1;
@@ -2447,6 +2595,26 @@
               </div>
             </div>
 
+            <!-- Pure Read-Only Watch Stage (Observation Mode: Live Stream when streaming, Screenshot when idle, no input passthrough) -->
+            <div class="chat-watch-stage" id="chat-watch-stage" hidden>
+              <div class="chat-watch-bar">
+                <div class="chat-watch-left">
+                  <span class="watch-live-dot" id="watch-live-dot"></span>
+                  <span class="chat-watch-badge" id="watch-source-badge">观察模式 · 连接中…</span>
+                  <span class="chat-watch-fps" id="watch-fps-badge">— FPS</span>
+                  <span class="chat-watch-action" id="watch-action-text">纯只读观察（不传递键鼠）</span>
+                </div>
+                <div class="chat-watch-actions">
+                  <button type="button" class="btn subtle sm" id="btn-watch-size" title="切换观察画面高度">放大</button>
+                  <button type="button" class="btn subtle sm" id="btn-watch-close" title="关闭当前会话观察模式">关闭</button>
+                </div>
+              </div>
+              <div class="chat-watch-canvas-wrap" id="chat-watch-canvas-wrap">
+                <canvas id="chat-watch-canvas" width="1280" height="720" aria-label="实时观察画面（纯只读，不传递键鼠）"></canvas>
+                <div id="watch-overlay-msg" class="preview-overlay-msg">正在连接观察画面…</div>
+              </div>
+            </div>
+
             <div class="chat-scroll" id="chat-scroll">
               <div class="chat-feed" id="agent-history" aria-live="polite"></div>
             </div>
@@ -2883,6 +3051,11 @@
         <div class="toolbar-row">
           <button type="button" class="btn sm" id="btn-refresh-windows">刷新 HWND</button>
           <button type="button" class="btn sm danger" id="btn-unbind-target" disabled>不绑定（前台模式）</button>
+          <label class="watch-mode-toggle" id="target-watch-toggle-label" title="开启后在聊天栏上方实时显示画面（视频直播中复用直播流，未开播自动截帧；纯只读观察，不传递键鼠）">
+            <input type="checkbox" id="target-watch-mode">
+            <span class="watch-dot"></span>
+            <span>观察模式</span>
+          </label>
         </div>
       </div>
       <p class="dialog-desc" style="margin-bottom:10px">点击任意窗口的「选择（后台）」进入<strong>模式选择与实时交互测试</strong>；不选或点击「不绑定」则使用<strong>前台模式</strong>（全屏桌面）。支持多会话同时绑定不同窗口并行运行。</p>
@@ -3073,6 +3246,7 @@
           if (sc && isNearBottom(sc, 120)) sc.scrollTop = sc.scrollHeight;
         });
       }
+      if (typeof syncWatchStage === 'function') syncWatchStage();
     }
 
     document.querySelectorAll('.nav-tab').forEach((btn) => {
@@ -3754,6 +3928,7 @@
             scrollBottomBtn.classList.remove('show');
           }
         }
+        if (typeof syncWatchStage === 'function') syncWatchStage();
       } catch (e) {
         if (!state.lastMsgSig) {
           $('agent-history').textContent = '加载对话历史失败: ' + e.message;
@@ -3923,7 +4098,7 @@
         });
         if (extra) {
           agentInput.value = '';
-          autoResizeInput();
+          autoResizeTextarea();
         }
         showToast('已重置会话（保留历史），正在用 gpt-6.3-astra (low) 总结前文并续跑');
         setTimeout(() => loadAgentHistory(true), 400);
@@ -4503,6 +4678,7 @@
       $('target-step-pick').hidden = step !== 'pick';
       $('target-step-mode').hidden = step !== 'mode';
       dlg.classList.toggle('mode-step', step === 'mode');
+      if (typeof syncWatchStage === 'function') syncWatchStage();
     }
 
     async function openTargetPicker(conversationId = null, sessionTitle = '') {
@@ -4516,6 +4692,7 @@
       setTargetDialogStep('pick');
       $('target-window-search').value = '';
       renderDialogTargetHeader();
+      syncDialogWatchToggle();
       $('target-dialog').showModal();
       $('target-window-search').focus();
       await Promise.all([loadTargetStatus(cid), loadWindowsList()]);
@@ -5147,6 +5324,7 @@
         await loadAgentHistory(false);
       }
       setTargetDialogStep('pick');
+      if (typeof syncWatchStage === 'function') syncWatchStage();
     });
 
     async function unbindTargetFor(conversationId = null) {
@@ -5258,6 +5436,243 @@
     $('btn-refresh-windows').addEventListener('click', loadWindowsList);
     $('target-window-search').addEventListener('input', renderWindowsList);
     $('btn-unbind-target').addEventListener('click', () => unbindTargetFor(state.targetDialogConvId));
+
+    // ===== Pure Read-Only Observation Mode (Watch Stage Above Chat) =====
+    const WATCH_SESSIONS_KEY = 'opendive_watch_sessions';
+    const WATCH_EXPANDED_KEY = 'opendive_watch_expanded';
+    const watchState = {
+      sessions: {},
+      expanded: localStorage.getItem(WATCH_EXPANDED_KEY) === '1',
+      activeConvId: null,
+      loopGen: 0,
+      abortCtrl: null,
+      fpsCount: 0,
+      fpsWindowStart: 0,
+      lastSource: '',
+    };
+    try {
+      const saved = JSON.parse(localStorage.getItem(WATCH_SESSIONS_KEY) || '{}');
+      if (saved && typeof saved === 'object') watchState.sessions = saved;
+    } catch {}
+
+    function saveWatchSessions() {
+      try { localStorage.setItem(WATCH_SESSIONS_KEY, JSON.stringify(watchState.sessions)); } catch {}
+    }
+
+    function isWatchEnabled(cid) {
+      return !!(cid && watchState.sessions[cid]);
+    }
+
+    function setWatchEnabled(cid, on) {
+      if (!cid) return;
+      if (on) {
+        watchState.sessions[cid] = true;
+      } else {
+        delete watchState.sessions[cid];
+      }
+      saveWatchSessions();
+      syncDialogWatchToggle();
+      syncWatchStage();
+    }
+
+    function syncDialogWatchToggle() {
+      const cid = state.targetDialogConvId || state.conversationId;
+      const cb = $('target-watch-mode');
+      const lbl = $('target-watch-toggle-label');
+      if (!cb || !lbl) return;
+      const on = isWatchEnabled(cid);
+      cb.checked = on;
+      lbl.classList.toggle('checked', on);
+    }
+
+    function updateWatchTelemetry() {
+      const cid = state.conversationId;
+      const actionEl = $('watch-action-text');
+      if (!actionEl) return;
+      const liveInfo = (cid && state.liveSessions?.[cid]) || state.live || {};
+      const tgt = (cid && state.sessionTargets?.[cid]) || state.targetStatus;
+      const tgtName = tgt && tgt.bound && tgt.target
+        ? (tgt.target.exe_name || tgt.target.title || '后台窗口')
+        : '前台桌面';
+      const st = liveInfo.state || 'Idle';
+      const lastAct = (liveInfo.last_action || '').trim();
+      if (st === 'Live' && lastAct) {
+        actionEl.textContent = `[${tgtName}] ${lastAct} · 只读不传键鼠`;
+      } else if (st === 'Live') {
+        actionEl.textContent = `[${tgtName}] 运行中 · 只读不传键鼠`;
+      } else if (st === 'Connecting') {
+        actionEl.textContent = `[${tgtName}] 连接中… · 只读不传键鼠`;
+      } else {
+        actionEl.textContent = `[${tgtName}] 待命观察 · 纯只读不传键鼠`;
+      }
+    }
+
+    function showWatchOverlay(text, isErr = false) {
+      const el = $('watch-overlay-msg');
+      if (!el) return;
+      if (!text) {
+        el.hidden = true;
+        el.textContent = '';
+        el.classList.remove('err');
+      } else {
+        el.hidden = false;
+        el.textContent = text;
+        el.classList.toggle('err', !!isErr);
+      }
+    }
+
+    function stopWatchLoop() {
+      watchState.loopGen++;
+      watchState.activeConvId = null;
+      if (watchState.abortCtrl) {
+        try { watchState.abortCtrl.abort(); } catch (_) {}
+        watchState.abortCtrl = null;
+      }
+    }
+
+    function startWatchLoop(cid) {
+      stopWatchLoop();
+      const myGen = ++watchState.loopGen;
+      watchState.activeConvId = cid;
+      watchState.fpsCount = 0;
+      watchState.fpsWindowStart = performance.now();
+      watchState.lastSource = '';
+      const canvas = $('chat-watch-canvas');
+      const ctx = canvas.getContext('2d');
+      const badge = $('watch-source-badge');
+      const dot = $('watch-live-dot');
+      const fpsEl = $('watch-fps-badge');
+      badge.textContent = '观察模式 · 连接中…';
+      badge.classList.remove('live');
+      dot.classList.remove('live');
+      fpsEl.textContent = '… FPS';
+      showWatchOverlay('正在连接观察画面…');
+
+      const tick = async () => {
+        if (
+          myGen !== watchState.loopGen ||
+          !isWatchEnabled(state.conversationId) ||
+          state.conversationId !== cid ||
+          state.activeTab !== 'chat' ||
+          document.hidden ||
+          ($('target-dialog').open && previewState.step === 'mode')
+        ) {
+          return;
+        }
+        const t0 = performance.now();
+        const ctrl = new AbortController();
+        watchState.abortCtrl = ctrl;
+        let nextDelay = 250;
+        try {
+          // Omit `fresh`, `width`, `height` so backend returns zero-copy `live_stream` when
+          // video is streaming, and falls back to WGC/PrintWindow/GDI screenshot when idle.
+          const q = new URLSearchParams({
+            conversation_id: cid,
+            format: 'bmp',
+            coord_space: 'frame',
+            _t: String(Date.now()),
+          });
+          const res = await fetch('/api/vision/frame?' + q.toString(), {
+            signal: ctrl.signal,
+            cache: 'no-store',
+          });
+          if (myGen !== watchState.loopGen) return;
+          if (!res.ok) {
+            const errJson = await res.json().catch(() => ({}));
+            throw new Error(errJson.error || ('HTTP ' + res.status));
+          }
+          const src = res.headers.get('X-Frame-Source') || '';
+          const blob = await res.blob();
+          if (myGen !== watchState.loopGen) return;
+          const bmp = await createImageBitmap(blob);
+          if (myGen !== watchState.loopGen) {
+            bmp.close();
+            return;
+          }
+          if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+            canvas.width = bmp.width;
+            canvas.height = bmp.height;
+          }
+          ctx.drawImage(bmp, 0, 0);
+          bmp.close();
+
+          showWatchOverlay('');
+          const isLive = src === 'live_stream';
+          nextDelay = isLive ? 125 : 250;
+          dot.classList.toggle('live', isLive);
+          badge.classList.toggle('live', isLive);
+          if (isLive) {
+            badge.textContent = '直播中 · live_stream';
+          } else if (src === 'window_wgc') {
+            badge.textContent = '截图观察 · WGC 后台';
+          } else if (src === 'window_printwindow') {
+            badge.textContent = '截图观察 · PrintWindow';
+          } else {
+            badge.textContent = '截图观察 · 桌面';
+          }
+          watchState.lastSource = src;
+          watchState.fpsCount++;
+          const now = performance.now();
+          if (now - watchState.fpsWindowStart >= 1000) {
+            const fps = (watchState.fpsCount * 1000) / Math.max(1, now - watchState.fpsWindowStart);
+            fpsEl.textContent = fps.toFixed(1) + ' FPS';
+            watchState.fpsCount = 0;
+            watchState.fpsWindowStart = now;
+          }
+        } catch (err) {
+          if (myGen !== watchState.loopGen) return;
+          if (err && err.name === 'AbortError') return;
+          showWatchOverlay('抓帧失败：' + (err?.message || err), true);
+          nextDelay = 700;
+        }
+        if (myGen !== watchState.loopGen) return;
+        const elapsed = performance.now() - t0;
+        const wait = Math.max(16, nextDelay - elapsed);
+        setTimeout(tick, wait);
+      };
+      tick();
+    }
+
+    function syncWatchStage() {
+      const stage = $('chat-watch-stage');
+      if (!stage) return;
+      const cid = state.conversationId;
+      const enabled = isWatchEnabled(cid);
+      stage.hidden = !enabled;
+      stage.classList.toggle('expanded', !!watchState.expanded);
+      const sizeBtn = $('btn-watch-size');
+      if (sizeBtn) sizeBtn.textContent = watchState.expanded ? '紧凑' : '放大';
+
+      const canStream =
+        enabled &&
+        state.activeTab === 'chat' &&
+        !document.hidden &&
+        !($('target-dialog').open && previewState.step === 'mode');
+
+      if (!canStream) {
+        stopWatchLoop();
+        return;
+      }
+      updateWatchTelemetry();
+      if (watchState.activeConvId !== cid) {
+        startWatchLoop(cid);
+      }
+    }
+
+    $('target-watch-mode').addEventListener('change', (e) => {
+      const cid = state.targetDialogConvId || state.conversationId;
+      setWatchEnabled(cid, !!e.target.checked);
+      showToast(e.target.checked ? '已开启当前会话观察模式（纯只读，不传键鼠）' : '已关闭当前会话观察模式');
+    });
+    $('btn-watch-size').addEventListener('click', () => {
+      watchState.expanded = !watchState.expanded;
+      localStorage.setItem(WATCH_EXPANDED_KEY, watchState.expanded ? '1' : '0');
+      syncWatchStage();
+    });
+    $('btn-watch-close').addEventListener('click', () => {
+      setWatchEnabled(state.conversationId, false);
+    });
+    document.addEventListener('visibilitychange', () => syncWatchStage());
 
     function updateRemoteCpaBanner(s) {
       const banner = $('remote-cpa-banner');
