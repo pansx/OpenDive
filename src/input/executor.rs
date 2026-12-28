@@ -777,7 +777,13 @@ impl CommandExecutor {
             let (cx, cy) = self.frame_to_client(hwnd, self.cur_x, self.cur_y);
             let (ch, lx, ly) = hit_child(hwnd, cx, cy);
             if down {
-                self.focused_hwnd = Some(ch);
+                // Non-keyboard Win32 render surfaces (e.g. Qt5/cloud `"Static"` `RenderWindow`)
+                // accept mouse events but ignore `WM_KEYDOWN`/`WM_CHAR`; keep keyboard focus on root.
+                self.focused_hwnd = Some(if ch != hwnd && is_non_keyboard_child(ch) {
+                    hwnd
+                } else {
+                    ch
+                });
             }
             let lp = pack_point_lparam(lx, ly);
             let base_mk = held_buttons_mk_mask(&self.held_buttons);
@@ -860,7 +866,11 @@ impl CommandExecutor {
     }
 
     fn do_text(&self, text: &str) {
-        if let Some(dst) = self.focused_hwnd.or(self.target_hwnd) {
+        let dst = match (self.focused_hwnd.or(self.target_hwnd), self.target_hwnd) {
+            (Some(d), Some(root)) if d != root && is_non_keyboard_child(d) => Some(root),
+            (other, _) => other,
+        };
+        if let Some(dst) = dst {
             for unit in text.encode_utf16() {
                 if unit == 0x000A {
                     self.send_vk(0x0D, false);
@@ -918,7 +928,9 @@ impl CommandExecutor {
     fn do_press_key(&self, key: &str) {
         if let Some(vk) = map_vk(key) {
             self.send_vk(vk, false);
-            std::thread::sleep(Duration::from_millis(15));
+            // Cloud/3D games poll at 30-60Hz; 45ms hold in targeted window mode prevents missed taps.
+            let hold_ms = if self.target_hwnd.is_some() { 45 } else { 15 };
+            std::thread::sleep(Duration::from_millis(hold_ms));
             self.send_vk(vk, true);
         } else if key.chars().count() == 1 {
             self.do_text(key);
@@ -944,7 +956,11 @@ impl CommandExecutor {
             let _ = (vk, key_up);
             return;
         }
-        if let Some(dst) = self.focused_hwnd.or(self.target_hwnd) {
+        let dst = match (self.focused_hwnd.or(self.target_hwnd), self.target_hwnd) {
+            (Some(d), Some(root)) if d != root && is_non_keyboard_child(d) => Some(root),
+            (other, _) => other,
+        };
+        if let Some(dst) = dst {
             let scan = unsafe { win32::MapVirtualKeyW(vk as u32, win32::MAPVK_VK_TO_VSC) };
             let ext = is_extended_vk(vk);
             let msg = if key_up {
@@ -1006,6 +1022,21 @@ impl Drop for CommandExecutor {
     fn drop(&mut self) {
         self.release_all();
     }
+}
+
+/// Returns `true` if `hwnd` is a non-keyboard Win32 render surface class (e.g. `"Static"` used by
+/// Qt5/ANGLE/cloud game wrappers for `RenderWindow`) that never handles `WM_KEYDOWN`/`WM_CHAR`.
+fn is_non_keyboard_child(hwnd: win32::HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 64];
+    let n = unsafe { win32::GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if n <= 0 {
+        return false;
+    }
+    let cls = String::from_utf16_lossy(&buf[..n as usize]);
+    cls.eq_ignore_ascii_case("Static")
 }
 
 /// Pure helper scaling logical frame coordinates `(fx, fy)` (`0..frame_w, 0..frame_h`)
