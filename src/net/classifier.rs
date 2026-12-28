@@ -9,15 +9,32 @@
 //! The Codex backend only supports streaming responses (`stream: true`, `store: false`),
 //! so the SSE body is parsed here.
 
+use crate::core::accounts::{AgentChatMessage, SharedAppState};
 use crate::core::auth::CodexAuth;
 use crate::core::cpa_relay::{self, RemoteCpaConfig};
 use crate::core::logx;
 use crate::net::signaling::build_http_client;
 use serde_json::json;
+use std::sync::Arc;
+use std::time::Instant;
 
 const RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 /// Cheapest model exposed to Codex ChatGPT accounts (verified against the live endpoint).
 const CLASSIFIER_MODEL: &str = "gpt-5.6-luna";
+/// Account-pool model used to compactly summarize prior conversation history on session reset/resume.
+pub const SUMMARY_MODEL: &str = "gpt-6.3-astra";
+pub const SUMMARY_REASONING_EFFORT: &str = "low";
+pub const SUMMARY_NOTICE_PREFIX: &str = "已用 gpt-6.3-astra (low) 总结前文作为新会话提示词：\n";
+const SUMMARY_MAX_OUTPUT_CHARS: usize = 480;
+
+const SUMMARY_SYSTEM_PROMPT: &str = "\
+你是桌面自动化 Agent（Skydive）的会话交接压缩器。\n\
+请根据提供的历史对话记录，生成一段**极简、精准的中文交接提示词**，作为重置后新会话的第一条上下文。\n\
+严格要求：\n\
+1. 控制在 **260 字以内**（最多 4~5 条短句），绝不冗长、不寒暄、不使用大段 Markdown；\n\
+2. 必须完整保留：核心任务目标与重要约束/Skill 要点、用户中途提出的纠偏或补充要求、已完成进度、当前卡点或下一步动作；\n\
+3. 忽略低层鼠标坐标与重复的「继续」流水账；\n\
+4. 直接输出可供新会话立即执行的纯文本总结。";
 
 const SYSTEM_PROMPT: &str = "You classify a computer-use agent's last message. \
 Answer with exactly one word: YES or NO.\n\
@@ -194,6 +211,268 @@ pub async fn should_auto_continue_remote(
     parse_sse_verdict(&body, &tail)
 }
 
+fn clamp_chars(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        return trimmed.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = trimmed.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+fn is_action_line(msg: &AgentChatMessage) -> bool {
+    msg.role == "agent" && msg.text.starts_with("执行：")
+}
+
+/// Builds a compact, high-signal transcript for `gpt-6.3-astra (low)` summarization:
+/// always retains the original goal (first `user` message), any prior reset summary,
+/// recent human steering messages, recent non-action Agent reports, and a tiny tail of actions.
+pub fn build_summary_input_transcript(messages: &[AgentChatMessage]) -> String {
+    let mut first_user_idx: Option<usize> = None;
+    let mut last_prior_summary_idx: Option<usize> = None;
+    let mut user_indices: Vec<usize> = Vec::new();
+    let mut agent_notes: Vec<usize> = Vec::new();
+    let mut system_notes: Vec<usize> = Vec::new();
+    let mut recent_actions: Vec<String> = Vec::new();
+
+    for (idx, m) in messages.iter().enumerate() {
+        if m.role == "recording" {
+            continue;
+        }
+        let txt = m.text.trim();
+        if txt.is_empty() {
+            continue;
+        }
+        if m.role == "user" {
+            if first_user_idx.is_none() {
+                first_user_idx = Some(idx);
+            } else {
+                user_indices.push(idx);
+            }
+        } else if m.role == "system" {
+            if txt.starts_with(SUMMARY_NOTICE_PREFIX) {
+                last_prior_summary_idx = Some(idx);
+            } else if !txt.starts_with("已重置会话") {
+                system_notes.push(idx);
+            }
+        } else if is_action_line(m) {
+            if let Some(act) = txt.strip_prefix("执行：") {
+                recent_actions.push(act.trim().to_string());
+            }
+        } else if m.role == "agent" {
+            agent_notes.push(idx);
+        }
+    }
+
+    let mut out = Vec::new();
+    if let Some(i) = first_user_idx {
+        out.push(format!("【原始任务指令】\n{}", clamp_chars(&messages[i].text, 1800)));
+    }
+    if let Some(i) = last_prior_summary_idx {
+        let prev = messages[i]
+            .text
+            .trim()
+            .strip_prefix(SUMMARY_NOTICE_PREFIX)
+            .unwrap_or(&messages[i].text);
+        out.push(format!("【上一次重置总结】\n{}", clamp_chars(prev, 600)));
+    }
+
+    // Merge recent human instructions, meaningful agent text updates, and system notices in chronological order.
+    let mut timeline: Vec<usize> = Vec::new();
+    timeline.extend(user_indices.into_iter().rev().take(12));
+    timeline.extend(agent_notes.into_iter().rev().take(16));
+    timeline.extend(system_notes.into_iter().rev().take(4));
+    timeline.sort_unstable();
+    timeline.dedup();
+
+    if !timeline.is_empty() {
+        let mut lines = Vec::with_capacity(timeline.len());
+        for idx in timeline {
+            let m = &messages[idx];
+            let speaker = match m.role.as_str() {
+                "user" => "User",
+                "system" => "System",
+                _ => "Agent",
+            };
+            lines.push(format!("{}: {}", speaker, clamp_chars(&m.text, 320)));
+        }
+        out.push(format!("【关键对话与进展】\n{}", lines.join("\n")));
+    }
+
+    if !recent_actions.is_empty() {
+        let tail: Vec<String> = recent_actions
+            .into_iter()
+            .rev()
+            .take(6)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        out.push(format!("【最近操作】{}", tail.join(" -> ")));
+    }
+
+    out.join("\n\n")
+}
+
+/// Deterministic, noise-free fallback resume prompt if `gpt-6.3-astra` summarization fails.
+pub fn build_fallback_resume_prompt(
+    prior_messages: &[AgentChatMessage],
+    latest_user_text: &str,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(first_user) = prior_messages.iter().find(|m| m.role == "user") {
+        parts.push(format!("【原始目标】\n{}", clamp_chars(&first_user.text, 700)));
+    }
+    let extra_user_msgs: Vec<&AgentChatMessage> = prior_messages
+        .iter()
+        .filter(|m| m.role == "user")
+        .skip(1)
+        .collect();
+    let extra_users: Vec<String> = extra_user_msgs
+        .into_iter()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|m| format!("- {}", clamp_chars(&m.text, 160)))
+        .collect();
+    if !extra_users.is_empty() {
+        parts.push(format!("【用户补充要求】\n{}", extra_users.join("\n")));
+    }
+    let notes: Vec<String> = prior_messages
+        .iter()
+        .filter(|m| m.role == "agent" && !is_action_line(m) && !m.text.trim().is_empty())
+        .rev()
+        .take(5)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|m| format!("- {}", clamp_chars(&m.text, 160)))
+        .collect();
+    if !notes.is_empty() {
+        parts.push(format!("【最近进展】\n{}", notes.join("\n")));
+    }
+    let latest = latest_user_text.trim();
+    if parts.is_empty() {
+        return if latest.is_empty() {
+            "请继续完成当前任务。".to_string()
+        } else {
+            latest.to_string()
+        };
+    }
+    let tail_instr = if latest.is_empty() {
+        "请基于以上前文继续完成当前任务。".to_string()
+    } else {
+        format!("用户最新指令：{}", latest)
+    };
+    format!(
+        "请基于以下前文上下文继续当前任务：\n\n{}\n\n{}",
+        parts.join("\n\n"),
+        tail_instr
+    )
+}
+
+fn build_summary_payload(transcript: &str) -> serde_json::Value {
+    json!({
+        "model": SUMMARY_MODEL,
+        "reasoning": { "effort": SUMMARY_REASONING_EFFORT },
+        "store": false,
+        "stream": true,
+        "instructions": SUMMARY_SYSTEM_PROMPT,
+        "input": [{
+            "type": "message",
+            "role": "user",
+            "content": [{
+                "type": "input_text",
+                "text": format!("以下是需要交接压缩的历史对话记录：\n\n{}", transcript),
+            }],
+        }],
+    })
+}
+
+fn parse_sse_text(body: &str) -> Result<String, String> {
+    let mut output = String::new();
+    for line in body.lines() {
+        let line = line.trim();
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(ev) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
+        match ev.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+            "response.output_text.delta" => {
+                if let Some(d) = ev.get("delta").and_then(|d| d.as_str()) {
+                    output.push_str(d);
+                }
+            }
+            "response.incomplete" | "response.failed" | "error" => {
+                let em = ev
+                    .pointer("/response/error/message")
+                    .or_else(|| ev.pointer("/error/message"))
+                    .or_else(|| ev.get("message"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("summary model stream error");
+                return Err(em.to_string());
+            }
+            _ => {}
+        }
+    }
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return Err("summary model returned empty text".to_string());
+    }
+    Ok(clamp_chars(trimmed, SUMMARY_MAX_OUTPUT_CHARS))
+}
+
+/// Summarizes prior conversation history using `gpt-6.3-astra` (`reasoning.effort = "low"`)
+/// via the local account pool or configured remote CPA backend.
+pub async fn summarize_history_with_pool(
+    shared: &Arc<SharedAppState>,
+    prior_messages: &[AgentChatMessage],
+) -> Result<String, String> {
+    let transcript = build_summary_input_transcript(prior_messages);
+    if transcript.trim().is_empty() {
+        return Err("No prior messages to summarize".to_string());
+    }
+    let t0 = Instant::now();
+    let payload = build_summary_payload(&transcript);
+    let remote = shared.store.lock().unwrap().settings().remote_cpa_config();
+    let resp = if let Some(cfg) = remote {
+        cpa_relay::remote_codex_responses_stream(&cfg, &payload, 35).await?
+    } else {
+        cpa_relay::server_codex_responses_with_pool(shared, &payload, 35)
+            .await
+            .map_err(|(_, msg)| format!("{} summary error: {}", SUMMARY_MODEL, msg))?
+            .0
+    };
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("Failed reading summary SSE body: {}", e))?;
+    let summary = parse_sse_text(&body)?;
+    logx::info(
+        "SUMMARY",
+        &format!(
+            "Summarized {} prior msgs via {} ({}) -> {} chars in {} ms",
+            prior_messages.len(),
+            SUMMARY_MODEL,
+            SUMMARY_REASONING_EFFORT,
+            summary.chars().count(),
+            t0.elapsed().as_millis()
+        ),
+    );
+    Ok(summary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,5 +528,61 @@ mod tests {
     fn classifier_uses_cheapest_model() {
         assert_eq!(CLASSIFIER_MODEL, "gpt-5.6-luna");
         assert!(SYSTEM_PROMPT.contains("YES"));
+    }
+
+    #[test]
+    fn summary_payload_uses_gpt63a_low_and_filters_action_spam() {
+        let mut msgs = vec![
+            AgentChatMessage {
+                id: 1,
+                role: "user".to_string(),
+                text: "帮我获取星琼，优先打货币战争".to_string(),
+                session_id: None,
+                conversation_id: "c1".to_string(),
+                timestamp_ms: 1,
+            },
+            AgentChatMessage {
+                id: 2,
+                role: "agent".to_string(),
+                text: "已进入活动主界面".to_string(),
+                session_id: None,
+                conversation_id: "c1".to_string(),
+                timestamp_ms: 2,
+            },
+        ];
+        for i in 0..80 {
+            msgs.push(AgentChatMessage {
+                id: 3 + i,
+                role: "agent".to_string(),
+                text: format!("执行：click(leftx1@100,{i})"),
+                session_id: None,
+                conversation_id: "c1".to_string(),
+                timestamp_ms: (3 + i) as u128,
+            });
+        }
+        let transcript = build_summary_input_transcript(&msgs);
+        assert!(transcript.contains("帮我获取星琼，优先打货币战争"));
+        assert!(transcript.contains("已进入活动主界面"));
+        // Action spam must be collapsed to only the last 6 actions, not all 80.
+        assert!(!transcript.contains("click(leftx1@100,0)"));
+        assert!(transcript.contains("click(leftx1@100,79)"));
+
+        let payload = build_summary_payload(&transcript);
+        assert_eq!(payload["model"], "gpt-6.3-astra");
+        assert_eq!(payload["reasoning"]["effort"], "low");
+        assert_eq!(payload["stream"], true);
+
+        let fallback = build_fallback_resume_prompt(&msgs, "继续");
+        assert!(fallback.contains("帮我获取星琼，优先打货币战争"));
+        assert!(fallback.contains("已进入活动主界面"));
+        assert!(!fallback.contains("执行：click"));
+    }
+
+    #[test]
+    fn parse_sse_text_clamps_length() {
+        let body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"1. 目标：刷星琼\\n2. 下一步：点开始\"}\n\ndata: [DONE]\n\n";
+        let got = parse_sse_text(body).expect("parse_sse_text");
+        assert!(got.contains("刷星琼"));
+        assert!(got.chars().count() <= SUMMARY_MAX_OUTPUT_CHARS);
     }
 }

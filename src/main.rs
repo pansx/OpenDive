@@ -511,6 +511,7 @@ fn run_headless(args: CliArgs, shared: Arc<SharedAppState>) -> i32 {
         auto_continue_override: None,
         idle_continue_secs: settings.idle_continue_secs,
         idle_stop_secs: settings.idle_stop_secs,
+        prior_history: Vec::new(),
     };
 
     let rt = match tokio::runtime::Builder::new_multi_thread()

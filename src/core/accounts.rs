@@ -290,6 +290,10 @@ pub struct WebCommand {
     pub text: String,
     pub record: bool,
     pub auto_continue: Option<bool>,
+    /// When `true`, tear down any currently active WebRTC session for this conversation
+    /// WITHOUT clearing chat history, summarize prior history with `gpt-6.3-astra` (low),
+    /// and start a fresh WebRTC session using that concise summary as the first prompt.
+    pub reset: bool,
 }
 
 pub struct SharedAppState {
@@ -417,6 +421,37 @@ impl SharedAppState {
                 text,
                 record,
                 auto_continue,
+                reset: false,
+            });
+        }
+        cid
+    }
+
+    /// Queue a context-preserving session reset for `conversation_id`.
+    /// Never clears persisted chat history; the next session summarizes prior history with
+    /// `gpt-6.3-astra` (low) and uses that concise summary as its bootstrap prompt.
+    pub fn enqueue_web_reset_for(
+        &self,
+        conversation_id: Option<String>,
+        text: String,
+        record: bool,
+        auto_continue: Option<bool>,
+    ) -> String {
+        let cid = conversation_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.current_conversation_id());
+        let trimmed = text.trim().to_string();
+        if !trimmed.is_empty() {
+            self.push_agent_message_for(&cid, "user", trimmed.clone());
+        }
+        if let Ok(mut queue) = self.web_commands.lock() {
+            queue.push_back(WebCommand {
+                conversation_id: cid.clone(),
+                text: trimmed,
+                record,
+                auto_continue,
+                reset: true,
             });
         }
         cid
@@ -1752,12 +1787,40 @@ fn trim_agent_chat_per_session(
                 keep_flags[idx] = true;
             }
         } else {
+            // Preserve the first `user` message (sidebar title + original goal), then prioritize
+            // meaningful non-action messages (user instructions, Agent text summaries, system &
+            // recording notices) over `执行：...` low-level action spam so long runs never forget context.
             let pinned = first_user_idx.get(&cid).copied();
-            let tail_quota = if pinned.is_some() { max_per - 1 } else { max_per };
+            let mut remaining = max_per;
             if let Some(pidx) = pinned {
                 keep_flags[pidx] = true;
+                remaining = remaining.saturating_sub(1);
             }
-            for &idx in indices.iter().rev().take(tail_quota) {
+            let mut important: Vec<usize> = Vec::new();
+            let mut action_spam: Vec<usize> = Vec::new();
+            for &idx in &indices {
+                if Some(idx) == pinned {
+                    continue;
+                }
+                let m = &chat[idx];
+                let is_action_spam = m.role == "agent" && m.text.starts_with("执行：");
+                if is_action_spam {
+                    action_spam.push(idx);
+                } else {
+                    important.push(idx);
+                }
+            }
+            // Reserve at least up to 1/3 of quota for the most recent action updates if needed,
+            // while giving up to 2/3+ of quota (or all unused space) to real messages.
+            let min_action_reserve = (remaining / 3).min(action_spam.len());
+            let important_budget = remaining.saturating_sub(min_action_reserve);
+            let mut kept_important = 0usize;
+            for &idx in important.iter().rev().take(important_budget) {
+                keep_flags[idx] = true;
+                kept_important += 1;
+            }
+            let action_budget = remaining.saturating_sub(kept_important);
+            for &idx in action_spam.iter().rev().take(action_budget) {
                 keep_flags[idx] = true;
             }
         }
@@ -1868,6 +1931,8 @@ mod tests {
         push("conv-hsr", "user", "帮我刷星穹铁道星琼");
         push("conv-hsr", "agent", "自动战斗进行中");
         push("conv-zzz", "user", "帮我推绝区零剧情");
+        push("conv-zzz", "user", "中途纠偏：记得先领活动奖励再推主线");
+        push("conv-zzz", "agent", "已领取活动奖励，正在推进主线");
         for i in 0..400 {
             push("conv-zzz", "agent", &format!("执行：click(100,{i})"));
         }
@@ -1879,10 +1944,13 @@ mod tests {
         // HSR session must NOT be evicted by ZZZ's 400 action messages.
         assert_eq!(hsr.len(), 2);
         assert_eq!(hsr[0].text, "帮我刷星穹铁道星琼");
-        // ZZZ is capped at 50 messages AND keeps its initial user prompt for its sidebar title.
+        // ZZZ is capped at 50 messages, preserves ALL real user instructions & Agent text summaries
+        // ahead of `执行：...` spam, and still keeps the most recent action updates.
         assert_eq!(zzz.len(), 50);
         assert_eq!(zzz[0].role, "user");
         assert_eq!(zzz[0].text, "帮我推绝区零剧情");
+        assert!(zzz.iter().any(|m| m.text.contains("中途纠偏")));
+        assert!(zzz.iter().any(|m| m.text.contains("已领取活动奖励")));
         assert_eq!(zzz.last().unwrap().text, "执行：click(100,399)");
     }
 }

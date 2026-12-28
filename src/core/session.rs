@@ -2,7 +2,7 @@
 //! -> SkydiveRTC -> rustls Signaling -> Live Video/Audio Streaming -> Serial computer.commands Executor
 //! -> Closed-loop NTP feedback.
 
-use crate::core::accounts::{refresh_oauth_token, SharedAppState, StoredAccount};
+use crate::core::accounts::{refresh_oauth_token, AgentChatMessage, SharedAppState, StoredAccount};
 use crate::core::auth::CodexAuth;
 use crate::core::recorder::{LiveRecorder, SessionMeta, SessionRecorder};
 use crate::core::{auth, logx};
@@ -70,6 +70,10 @@ pub struct SessionConfig {
     pub idle_continue_secs: u64,
     /// Hard idle ceiling: stop even when the classifier is unavailable (0 = disabled).
     pub idle_stop_secs: u64,
+    /// Optional prior messages from the same logical conversation; when non-empty, `run_session`
+    /// summarizes them asynchronously with `gpt-6.3-astra` (`low`) via the account pool and uses
+    /// that concise summary as the first prompt of the fresh WebRTC session (history is never cleared).
+    pub prior_history: Vec<AgentChatMessage>,
 }
 
 impl Default for SessionConfig {
@@ -94,6 +98,7 @@ impl Default for SessionConfig {
             auto_continue_override: None,
             idle_continue_secs: 15,
             idle_stop_secs: 60,
+            prior_history: Vec::new(),
         }
     }
 }
@@ -500,17 +505,77 @@ pub async fn run_session(
         return summary;
     }
 
+    // If this logical conversation already has prior history (session reset / resume after stop),
+    // summarize it concisely via the account pool's `gpt-6.3-astra` (`reasoning.effort = "low"`)
+    // and use that short summary as the first prompt of the fresh Skydive session without clearing history.
+    let effective_prompt = if !cfg.prior_history.is_empty() {
+        emit(UiEvent::Connecting(
+            "正在用 gpt-6.3-astra (low) 总结前文上下文…".to_string(),
+        ));
+        shared_state.set_live_status_for(&conv_id, "Connecting", None, None);
+        match crate::net::classifier::summarize_history_with_pool(&shared_state, &cfg.prior_history)
+            .await
+        {
+            Ok(summary_text) => {
+                shared_state.push_agent_message_for(
+                    &conv_id,
+                    "system",
+                    format!(
+                        "{}{}",
+                        crate::net::classifier::SUMMARY_NOTICE_PREFIX,
+                        summary_text
+                    ),
+                );
+                let latest = cfg.prompt.trim();
+                if latest.is_empty() {
+                    format!(
+                        "请基于以下前文总结继续完成当前任务：\n\n{}\n\n请直接从当前画面继续执行下一步。",
+                        summary_text
+                    )
+                } else {
+                    format!(
+                        "请基于以下前文总结继续当前任务：\n\n{}\n\n用户最新指令：{}",
+                        summary_text, latest
+                    )
+                }
+            }
+            Err(e) => {
+                logx::warn(
+                    "SUMMARY",
+                    &format!(
+                        "History summary via {} ({}) failed ({}); using clean non-action fallback",
+                        crate::net::classifier::SUMMARY_MODEL,
+                        crate::net::classifier::SUMMARY_REASONING_EFFORT,
+                        e
+                    ),
+                );
+                crate::net::classifier::build_fallback_resume_prompt(
+                    &cfg.prior_history,
+                    &cfg.prompt,
+                )
+            }
+        }
+    } else {
+        cfg.prompt.clone()
+    };
+
+    if stop_flag.load(Ordering::Relaxed) {
+        emit(UiEvent::Finished("Cancelled".to_string()));
+        shared_state.set_live_status_for(&conv_id, "Idle", None, None);
+        return summary;
+    }
+
     // Skydive enforces a 2048 UTF-8 byte ceiling on `session.input`.
     // When Skills or prior chat history make the prompt longer, send Part 1 in
     // `session.input` and immediately flush the remaining parts via `input.text.append`
     // once `session.created` arrives.
-    let (bootstrap_prompt, deferred_prompt_chunks) = prepare_prompt_chunks(&cfg.prompt);
+    let (bootstrap_prompt, deferred_prompt_chunks) = prepare_prompt_chunks(&effective_prompt);
     if !deferred_prompt_chunks.is_empty() {
         logx::info(
             "SESSION",
             &format!(
                 "Prompt is {} UTF-8 bytes (> {} limit); splitting into {} parts (1 bootstrap + {} appended)",
-                cfg.prompt.len(),
+                effective_prompt.len(),
                 MAX_PROMPT_CHUNK_BYTES,
                 1 + deferred_prompt_chunks.len(),
                 deferred_prompt_chunks.len()

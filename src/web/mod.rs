@@ -443,6 +443,18 @@ struct AgentStopPayload {
     all: bool,
 }
 
+#[derive(Deserialize, Default)]
+struct AgentResetPayload {
+    #[serde(default)]
+    conversation_id: Option<String>,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    record: bool,
+    #[serde(default)]
+    auto_continue: Option<bool>,
+}
+
 #[derive(Deserialize)]
 struct AgentSessionPayload {
     conversation_id: String,
@@ -772,6 +784,21 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedAppState>) ->
         ("POST", "/api/agent/new-session") => {
             let id = state.new_logical_session();
             write_json(&mut stream, 200, &json!({ "conversation_id": id })).await;
+        }
+        ("POST", "/api/agent/reset-session") => {
+            let payload = serde_json::from_slice::<AgentResetPayload>(&req.body).unwrap_or_default();
+            let cid = state.enqueue_web_reset_for(
+                payload.conversation_id,
+                payload.text,
+                payload.record,
+                payload.auto_continue,
+            );
+            write_json(
+                &mut stream,
+                202,
+                &json!({ "queued": true, "reset": true, "conversation_id": cid }),
+            )
+            .await;
         }
         ("POST", "/api/agent/stop") => {
             let payload = serde_json::from_slice::<AgentStopPayload>(&req.body).unwrap_or_default();

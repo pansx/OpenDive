@@ -378,6 +378,23 @@ impl AppState {
         record_override: Option<bool>,
         auto_continue_override: Option<bool>,
     ) {
+        self.start_session_with_history(
+            conversation_id,
+            prompt,
+            Vec::new(),
+            record_override,
+            auto_continue_override,
+        );
+    }
+
+    fn start_session_with_history(
+        &mut self,
+        conversation_id: String,
+        prompt: String,
+        prior_history: Vec<crate::core::accounts::AgentChatMessage>,
+        record_override: Option<bool>,
+        auto_continue_override: Option<bool>,
+    ) {
         // Stop any previous run of this same logical conversation.
         self.stop_session_for(&conversation_id);
 
@@ -425,6 +442,7 @@ impl AppState {
             auto_continue_override,
             idle_continue_secs: settings.idle_continue_secs,
             idle_stop_secs: settings.idle_stop_secs,
+            prior_history,
         };
 
         let connecting_label = if let Some(b) = bound {
@@ -660,71 +678,81 @@ impl AppState {
             let text = cmd.text;
             let record = cmd.record;
             let auto_continue = cmd.auto_continue;
-            if let Some(rs) = self.sessions.get(&conversation_id) {
-                if rs
-                    .handle
-                    .steer_with_options(text.clone(), record, auto_continue)
-                {
-                    logx::info(
-                        "WEB",
-                        &format!(
-                            "Agent message sent to active session {} ({} chars, record={}, auto_continue={:?})",
-                            conversation_id,
-                            text.chars().count(),
-                            record,
-                            auto_continue
-                        ),
-                    );
+            let reset = cmd.reset;
+            if !reset {
+                if let Some(rs) = self.sessions.get(&conversation_id) {
+                    if rs
+                        .handle
+                        .steer_with_options(text.clone(), record, auto_continue)
+                    {
+                        logx::info(
+                            "WEB",
+                            &format!(
+                                "Agent message sent to active session {} ({} chars, record={}, auto_continue={:?})",
+                                conversation_id,
+                                text.chars().count(),
+                                record,
+                                auto_continue
+                            ),
+                        );
+                    }
+                    continue;
                 }
-            } else {
-                if let Ok(mut active) = self.shared.active_conversation_id.lock() {
-                    *active = Some(conversation_id.clone());
-                }
+            } else if self.sessions.contains_key(&conversation_id) {
+                self.stop_session_for(&conversation_id);
                 logx::info(
                     "WEB",
                     &format!(
-                        "Starting agent session {} from WebUI ({} chars, record={}, auto_continue={:?}, concurrent_total={})",
-                        conversation_id,
-                        text.chars().count(),
-                        record,
-                        auto_continue,
-                        self.sessions.len() + 1
+                        "Resetting live session {} (preserving chat history for gpt-6.3-astra low summary)",
+                        conversation_id
                     ),
                 );
-                let history = self.shared.agent_history();
-                let session_history: Vec<_> = history
-                    .iter()
-                    .filter(|item| item.conversation_id == conversation_id && item.role != "recording")
-                    .collect();
-                let prior: Vec<String> = session_history
-                    .iter()
-                    .take(session_history.len().saturating_sub(1))
-                    .rev()
-                    .take(40)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .map(|item| {
-                        let speaker = match item.role.as_str() {
-                            "user" | "auto" => "User",
-                            "system" => "System",
-                            _ => "Agent",
-                        };
-                        format!("{}: {}", speaker, item.text)
-                    })
-                    .collect();
-                let prompt = if prior.is_empty() {
-                    text
-                } else {
-                    format!("Continue this same conversation and task. Treat the transcript below as the context of the current logical session.\n\n{}\n\nLatest user message: {}", prior.join("\n"), text)
-                };
-                self.start_session_for(
-                    conversation_id,
-                    prompt,
-                    if record { Some(true) } else { None },
-                    auto_continue,
+            }
+
+            if let Ok(mut active) = self.shared.active_conversation_id.lock() {
+                *active = Some(conversation_id.clone());
+            }
+            let history = self.shared.agent_history();
+            let mut session_history: Vec<_> = history
+                .into_iter()
+                .filter(|item| item.conversation_id == conversation_id && item.role != "recording")
+                .collect();
+            // Exclude the just-enqueued latest user message at the tail (if `text` is non-empty)
+            // so `prior_history` contains only earlier turns to summarize.
+            if !text.trim().is_empty()
+                && session_history
+                    .last()
+                    .is_some_and(|m| m.role == "user" && m.text == text)
+            {
+                session_history.pop();
+            }
+            if reset {
+                self.shared.push_agent_message_for(
+                    &conversation_id,
+                    "system",
+                    "已重置会话（历史记录保留），正在用 gpt-6.3-astra (low) 总结前文…".to_string(),
                 );
             }
+            logx::info(
+                "WEB",
+                &format!(
+                    "Starting agent session {} from WebUI ({} chars, reset={}, prior_msgs={}, record={}, auto_continue={:?}, concurrent_total={})",
+                    conversation_id,
+                    text.chars().count(),
+                    reset,
+                    session_history.len(),
+                    record,
+                    auto_continue,
+                    self.sessions.len() + 1
+                ),
+            );
+            self.start_session_with_history(
+                conversation_id,
+                text,
+                session_history,
+                if record { Some(true) } else { None },
+                auto_continue,
+            );
         }
 
         let mut drained: Vec<(String, UiEvent)> = Vec::new();
