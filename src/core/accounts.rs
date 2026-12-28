@@ -539,9 +539,7 @@ impl SharedAppState {
                     .unwrap_or_default()
                     .as_millis(),
             });
-            while chat.len() > 300 {
-                chat.pop_front();
-            }
+            trim_agent_chat_per_session(&mut chat, 300, 30);
             let _ = fs::write(&self.agent_history_path, serde_json::to_vec_pretty(&*chat).unwrap_or_default());
         }
     }
@@ -574,7 +572,9 @@ impl SharedAppState {
 
     pub fn select_logical_session(&self, id: String) -> bool {
         let exists = self.agent_history().iter().any(|message| message.conversation_id == id)
-            || self.logical_session_id.lock().map(|current| *current == id).unwrap_or(false);
+            || self.logical_session_id.lock().map(|current| *current == id).unwrap_or(false)
+            || self.live_sessions.lock().map(|m| m.contains_key(&id)).unwrap_or(false)
+            || self.target.current_for(&id).is_some();
         if exists {
             if let Ok(mut current) = self.logical_session_id.lock() {
                 *current = id;
@@ -1699,6 +1699,78 @@ pub async fn check_wham_usage(
     Err(last_err)
 }
 
+/// Trims `chat` per `conversation_id` so one long-running session with hundreds of action updates
+/// never evicts other sessions or erases its own initial `user` message (sidebar title).
+/// Retains up to `max_sessions` most-recently-active conversations and `max_per_session` messages each.
+fn trim_agent_chat_per_session(
+    chat: &mut VecDeque<AgentChatMessage>,
+    max_per_session: usize,
+    max_sessions: usize,
+) {
+    if chat.is_empty() {
+        return;
+    }
+    let max_per = max_per_session.max(2);
+    let max_sess = max_sessions.max(1);
+
+    // 1. Determine the most recently active `max_sess` conversations by last message index.
+    let mut last_seen: HashMap<String, usize> = HashMap::new();
+    for (idx, msg) in chat.iter().enumerate() {
+        last_seen.insert(msg.conversation_id.clone(), idx);
+    }
+    let allowed_sessions: std::collections::HashSet<String> = if last_seen.len() > max_sess {
+        let mut pairs: Vec<(String, usize)> = last_seen.into_iter().collect();
+        pairs.sort_by(|a, b| b.1.cmp(&a.1));
+        pairs.into_iter().take(max_sess).map(|(k, _)| k).collect()
+    } else {
+        last_seen.into_keys().collect()
+    };
+
+    // 2. For each kept conversation, always keep its first `user` message (for title) plus its
+    //    most recent messages up to `max_per`.
+    let mut first_user_idx: HashMap<String, usize> = HashMap::new();
+    let mut per_session_indices: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, msg) in chat.iter().enumerate() {
+        if !allowed_sessions.contains(&msg.conversation_id) {
+            continue;
+        }
+        if msg.role == "user" {
+            first_user_idx
+                .entry(msg.conversation_id.clone())
+                .or_insert(idx);
+        }
+        per_session_indices
+            .entry(msg.conversation_id.clone())
+            .or_default()
+            .push(idx);
+    }
+
+    let mut keep_flags = vec![false; chat.len()];
+    for (cid, indices) in per_session_indices {
+        if indices.len() <= max_per {
+            for idx in indices {
+                keep_flags[idx] = true;
+            }
+        } else {
+            let pinned = first_user_idx.get(&cid).copied();
+            let tail_quota = if pinned.is_some() { max_per - 1 } else { max_per };
+            if let Some(pidx) = pinned {
+                keep_flags[pidx] = true;
+            }
+            for &idx in indices.iter().rev().take(tail_quota) {
+                keep_flags[idx] = true;
+            }
+        }
+    }
+
+    let mut i = 0usize;
+    chat.retain(|_| {
+        let k = keep_flags[i];
+        i += 1;
+        k
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1775,5 +1847,42 @@ mod tests {
         assert_eq!(store2.settings().cpa_api_key, key1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_trim_agent_chat_per_session_preserves_other_sessions_and_titles() {
+        let mut chat = VecDeque::new();
+        let mut next_id = 1u64;
+        let mut push = |cid: &str, role: &str, text: &str| {
+            chat.push_back(AgentChatMessage {
+                id: next_id,
+                role: role.to_string(),
+                text: text.to_string(),
+                session_id: None,
+                conversation_id: cid.to_string(),
+                timestamp_ms: next_id as u128 * 1000,
+            });
+            next_id += 1;
+        };
+
+        push("conv-hsr", "user", "帮我刷星穹铁道星琼");
+        push("conv-hsr", "agent", "自动战斗进行中");
+        push("conv-zzz", "user", "帮我推绝区零剧情");
+        for i in 0..400 {
+            push("conv-zzz", "agent", &format!("执行：click(100,{i})"));
+        }
+
+        trim_agent_chat_per_session(&mut chat, 50, 30);
+
+        let hsr: Vec<_> = chat.iter().filter(|m| m.conversation_id == "conv-hsr").collect();
+        let zzz: Vec<_> = chat.iter().filter(|m| m.conversation_id == "conv-zzz").collect();
+        // HSR session must NOT be evicted by ZZZ's 400 action messages.
+        assert_eq!(hsr.len(), 2);
+        assert_eq!(hsr[0].text, "帮我刷星穹铁道星琼");
+        // ZZZ is capped at 50 messages AND keeps its initial user prompt for its sidebar title.
+        assert_eq!(zzz.len(), 50);
+        assert_eq!(zzz[0].role, "user");
+        assert_eq!(zzz[0].text, "帮我推绝区零剧情");
+        assert_eq!(zzz.last().unwrap().text, "执行：click(100,399)");
     }
 }

@@ -449,6 +449,7 @@ extern "system" {
     pub fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
     pub fn GetWindowLongPtrW(hWnd: HWND, nIndex: i32) -> isize;
     pub fn GetWindow(hWnd: HWND, uCmd: UINT) -> HWND;
+    pub fn GetParent(hWnd: HWND) -> HWND;
     pub fn SetProcessDPIAware() -> BOOL;
     pub fn DrawTextW(
         hdc: HDC,

@@ -822,9 +822,15 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<SharedAppState>) ->
             let target_status = state.target.status_json_for(&current);
             let session_targets = state.target.all_statuses_json();
             let messages = state.agent_history();
+            let target_ids: Vec<String> = session_targets
+                .as_object()
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
             let sessions: Vec<String> = messages
                 .iter()
                 .map(|item| item.conversation_id.clone())
+                .chain(live_sessions.keys().cloned())
+                .chain(target_ids.into_iter())
                 .chain(std::iter::once(current.clone()))
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()

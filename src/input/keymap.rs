@@ -19,23 +19,55 @@ pub fn send_inputs(items: &[win32::INPUT]) {
     }
 }
 
-/// Resolve the deepest visible child window at client coordinates `(cx, cy)` relative to `root`,
-/// returning `(child_hwnd, child_client_x, child_client_y)`. Falls back to `(root, cx, cy)`.
+fn child_depth(root: win32::HWND, ch: win32::HWND) -> u32 {
+    let mut depth = 0u32;
+    let mut cur = ch;
+    while !cur.is_null() && cur != root && depth < 32 {
+        cur = unsafe { win32::GetParent(cur) };
+        depth += 1;
+    }
+    depth
+}
+
+fn is_ignored_hit_child_class(class_name: &str) -> bool {
+    class_name.eq_ignore_ascii_case("Intermediate D3D Window")
+}
+
+/// Pure tie-breaker for `hit_child`: smaller area always wins; on equal area only a strictly
+/// deeper nested descendant replaces the current best (preserving Windows top-to-bottom Z-order
+/// among equal-area siblings such as Chrome's `Chrome_RenderWidgetHostHWND` vs `Intermediate D3D Window`,
+/// while still drilling into nested equal-area Qt5/GameViewer children).
+fn is_better_child_candidate(area: i64, depth: u32, best_area: i64, best_depth: u32) -> bool {
+    area > 0 && (area < best_area || (area == best_area && depth > best_depth))
+}
+
+/// Resolve the deepest visible interactive child window at client coordinates `(cx, cy)` relative
+/// to `root`, returning `(child_hwnd, child_client_x, child_client_y)`. Falls back to `(root, cx, cy)`.
 pub fn hit_child(root: win32::HWND, cx: i32, cy: i32) -> (win32::HWND, i32, i32) {
     let mut screen_pt = win32::POINT { x: cx, y: cy };
     if unsafe { win32::ClientToScreen(root, &mut screen_pt) } == 0 {
         return (root, cx, cy);
     }
     struct Ctx {
+        root: win32::HWND,
         sx: i32,
         sy: i32,
         best_area: i64,
+        best_depth: u32,
         best: Option<(win32::HWND, i32, i32)>,
     }
     unsafe extern "system" fn cb(ch: win32::HWND, lp: win32::LPARAM) -> win32::BOOL {
         let ctx = &mut *(lp as *mut Ctx);
         if win32::IsWindowVisible(ch) == 0 {
             return 1;
+        }
+        let mut cls_buf = [0u16; 64];
+        let cls_n = win32::GetClassNameW(ch, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+        if cls_n > 0 {
+            let cls = String::from_utf16_lossy(&cls_buf[..cls_n as usize]);
+            if is_ignored_hit_child_class(&cls) {
+                return 1;
+            }
         }
         let mut r = win32::RECT::default();
         if win32::GetWindowRect(ch, &mut r) != 0
@@ -45,15 +77,15 @@ pub fn hit_child(root: win32::HWND, cx: i32, cy: i32) -> (win32::HWND, i32, i32)
             && ctx.sy < r.bottom
         {
             let area = (r.right - r.left) as i64 * (r.bottom - r.top) as i64;
-            // Use `<=` because `EnumChildWindows` visits parents before deeper nested children;
-            // apps like Qt5/GameViewer often wrap a render canvas in multiple identical-size child windows.
-            if area > 0 && area <= ctx.best_area {
+            let depth = child_depth(ctx.root, ch);
+            if is_better_child_candidate(area, depth, ctx.best_area, ctx.best_depth) {
                 let mut child_pt = win32::POINT {
                     x: ctx.sx,
                     y: ctx.sy,
                 };
                 if win32::ScreenToClient(ch, &mut child_pt) != 0 {
                     ctx.best_area = area;
+                    ctx.best_depth = depth;
                     ctx.best = Some((ch, child_pt.x, child_pt.y));
                 }
             }
@@ -61,9 +93,11 @@ pub fn hit_child(root: win32::HWND, cx: i32, cy: i32) -> (win32::HWND, i32, i32)
         1
     }
     let mut ctx = Ctx {
+        root,
         sx: screen_pt.x,
         sy: screen_pt.y,
         best_area: i64::MAX,
+        best_depth: 0,
         best: None,
     };
     unsafe {
@@ -169,5 +203,19 @@ mod tests {
         assert_eq!(map_vk("Ctrl"), Some(0x11));
         assert_eq!(map_vk("escape"), Some(0x1B));
         assert_eq!(map_vk("f5"), Some(0x74));
+    }
+
+    #[test]
+    fn test_hit_child_candidate_depth_vs_sibling() {
+        let area = 1920i64 * 1080i64;
+        // Same-depth equal-area sibling (e.g. Chrome Intermediate D3D Window) must NOT steal from top sibling.
+        assert!(!is_better_child_candidate(area, 1, area, 1));
+        // Deeper nested equal-area descendant (e.g. GameViewer 4-level Qt5 canvas) MUST replace outer parent.
+        assert!(is_better_child_candidate(area, 2, area, 1));
+        assert!(is_better_child_candidate(area, 4, area, 3));
+        // Strictly smaller child control always wins regardless of depth.
+        assert!(is_better_child_candidate(400 * 300, 1, area, 3));
+        assert!(is_ignored_hit_child_class("Intermediate D3D Window"));
+        assert!(!is_ignored_hit_child_class("Chrome_RenderWidgetHostHWND"));
     }
 }
