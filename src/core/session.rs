@@ -41,9 +41,19 @@ pub enum UiEvent {
         frames_sent: u64,
         bytes_sent: u64,
     },
+    /// Current Skydive WebRTC session reached `AUTO_RESET_MESSAGE_LIMIT` (300) items;
+    /// tear down old RTC session while keeping all UI history intact, summarize recent 300
+    /// AI text / user instructions via `gpt-6.3-astra (low)`, and launch a fresh WebRTC session.
+    AutoReset {
+        reason: String,
+    },
     Finished(String),
     Error(String),
 }
+
+/// Automatically reset and compact Skydive WebRTC context after this many executed commands /
+/// AI messages / auto-continues within a single live WebRTC session (UI history is never cleared).
+pub const AUTO_RESET_MESSAGE_LIMIT: usize = 300;
 
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
@@ -1153,11 +1163,24 @@ pub async fn run_session(
     let mut last_continue: Option<Instant> = None;
     let mut auto_continues: u32 = 0;
     let mut last_auto_seq: u64 = 0;
+    let mut auto_reset_reason: Option<String> = None;
 
     while !stop_flag.load(Ordering::Relaxed)
         && !exec_finished.load(Ordering::Relaxed)
         && !rtc.shared().closed.load(Ordering::Relaxed)
     {
+        let session_items = exec_count.load(Ordering::Relaxed)
+            + note_seq.load(Ordering::Relaxed) as usize
+            + auto_continues as usize;
+        if session_items >= AUTO_RESET_MESSAGE_LIMIT {
+            let reason = format!(
+                "单次 Skydive 会话已达 {} 条操作/回复（上限 {}），自动重置并压缩上下文",
+                session_items, AUTO_RESET_MESSAGE_LIMIT
+            );
+            logx::info("SESSION", &reason);
+            auto_reset_reason = Some(reason);
+            break;
+        }
         if let Some(dl) = deadline {
             if Instant::now() >= dl {
                 logx::info("SESSION", "Timeout reached");
@@ -1582,7 +1605,14 @@ pub async fn run_session(
         push_recording_chat_notice(&shared_state, &conv_id, &dir);
     }
 
-    if summary.finished {
+    // Explicitly drop the session input lock before emitting AutoReset/Finished so a seamlessly
+    // restarted session starts from a clean lock & capture state.
+    drop(_session_input_lock);
+
+    if let Some(reason) = auto_reset_reason.filter(|_| !stop_flag.load(Ordering::Relaxed)) {
+        shared_state.set_live_status_for(&conv_id, "Connecting", None, None);
+        emit(UiEvent::AutoReset { reason });
+    } else if summary.finished {
         shared_state.set_live_status_for(&conv_id, "Done", None, None);
         emit(UiEvent::Finished("Done".to_string()));
     } else if stop_flag.load(Ordering::Relaxed) {

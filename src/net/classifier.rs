@@ -25,7 +25,8 @@ const CLASSIFIER_MODEL: &str = "gpt-5.6-luna";
 pub const SUMMARY_MODEL: &str = "gpt-6.3-astra";
 pub const SUMMARY_REASONING_EFFORT: &str = "low";
 pub const SUMMARY_NOTICE_PREFIX: &str =
-    "已重置会话（历史保留，AI 仅携带以下 gpt-6.3-astra low 总结）：\n";
+    "已自动重置会话（UI 保留全部历史，AI 仅携带以下 gpt-6.3-astra low 总结）：\n";
+const SUMMARY_MAX_RECENT_TURNS: usize = 300;
 const SUMMARY_MAX_OUTPUT_CHARS: usize = 480;
 
 const SUMMARY_SYSTEM_PROMPT: &str = "\
@@ -228,49 +229,49 @@ fn is_action_line(msg: &AgentChatMessage) -> bool {
     msg.role == "agent" && msg.text.starts_with("执行：")
 }
 
-/// Builds a compact, high-signal transcript for `gpt-6.3-astra (low)` summarization:
-/// always retains the original goal (first `user` message), any prior reset summary,
-/// recent human steering messages, recent non-action Agent reports, and a tiny tail of actions.
+/// Builds a clean transcript of ONLY AI text replies and human user instructions (STRICTLY
+/// excluding concrete `执行：...` mouse/keyboard operations and `recording` notices), taking
+/// up to the most recent 300 turns (rolling forward from the latest reset summary if present,
+/// while preserving the original first `user` instruction).
 pub fn build_summary_input_transcript(messages: &[AgentChatMessage]) -> String {
     let mut first_user_idx: Option<usize> = None;
     let mut last_prior_summary_idx: Option<usize> = None;
-    let mut user_indices: Vec<usize> = Vec::new();
-    let mut agent_notes: Vec<usize> = Vec::new();
-    let mut system_notes: Vec<usize> = Vec::new();
-    let mut recent_actions: Vec<String> = Vec::new();
+    let mut dialog_indices: Vec<usize> = Vec::new();
 
     for (idx, m) in messages.iter().enumerate() {
-        if m.role == "recording" {
-            continue;
-        }
         let txt = m.text.trim();
         if txt.is_empty() {
             continue;
         }
-        if m.role == "user" {
-            if first_user_idx.is_none() {
-                first_user_idx = Some(idx);
-            } else {
-                user_indices.push(idx);
+        match m.role.as_str() {
+            "user" => {
+                if first_user_idx.is_none() {
+                    first_user_idx = Some(idx);
+                } else {
+                    dialog_indices.push(idx);
+                }
             }
-        } else if m.role == "system" {
-            if txt.starts_with(SUMMARY_NOTICE_PREFIX) {
-                last_prior_summary_idx = Some(idx);
-            } else if !txt.starts_with("已重置会话") {
-                system_notes.push(idx);
+            "agent" => {
+                // Strictly exclude concrete action records (`执行：...`); keep only AI text replies.
+                if !is_action_line(m) {
+                    dialog_indices.push(idx);
+                }
             }
-        } else if is_action_line(m) {
-            if let Some(act) = txt.strip_prefix("执行：") {
-                recent_actions.push(act.trim().to_string());
+            "system" => {
+                if txt.starts_with(SUMMARY_NOTICE_PREFIX) {
+                    last_prior_summary_idx = Some(idx);
+                }
             }
-        } else if m.role == "agent" {
-            agent_notes.push(idx);
+            _ => {}
         }
     }
 
     let mut out = Vec::new();
     if let Some(i) = first_user_idx {
-        out.push(format!("【原始任务指令】\n{}", clamp_chars(&messages[i].text, 1800)));
+        out.push(format!(
+            "【原始任务指令】\n{}",
+            clamp_chars(&messages[i].text, 1800)
+        ));
     }
     if let Some(i) = last_prior_summary_idx {
         let prev = messages[i]
@@ -278,61 +279,39 @@ pub fn build_summary_input_transcript(messages: &[AgentChatMessage]) -> String {
             .trim()
             .strip_prefix(SUMMARY_NOTICE_PREFIX)
             .unwrap_or(&messages[i].text);
-        out.push(format!("【上一次重置总结】\n{}", clamp_chars(prev, 600)));
+        out.push(format!("【上一次自动重置总结】\n{}", clamp_chars(prev, 600)));
     }
 
-    // If there was a previous reset summary, roll forward from it: only merge timeline messages
-    // strictly after `last_prior_summary_idx` so repeated resets never re-digest stale chatter.
+    // Roll forward from the previous reset summary if present; take up to the most recent 300
+    // AI text replies and user instructions (excluding all concrete operations).
     let after_idx = last_prior_summary_idx.map(|i| i + 1).unwrap_or(0);
-    let mut timeline: Vec<usize> = Vec::new();
-    timeline.extend(
-        user_indices
-            .into_iter()
-            .filter(|&i| i >= after_idx)
-            .rev()
-            .take(12),
-    );
-    timeline.extend(
-        agent_notes
-            .into_iter()
-            .filter(|&i| i >= after_idx)
-            .rev()
-            .take(16),
-    );
-    timeline.extend(
-        system_notes
-            .into_iter()
-            .filter(|&i| i >= after_idx)
-            .rev()
-            .take(4),
-    );
-    timeline.sort_unstable();
-    timeline.dedup();
+    let recent_dialog: Vec<usize> = dialog_indices
+        .into_iter()
+        .filter(|&i| i >= after_idx)
+        .rev()
+        .take(SUMMARY_MAX_RECENT_TURNS)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
 
-    if !timeline.is_empty() {
-        let mut lines = Vec::with_capacity(timeline.len());
-        for idx in timeline {
+    if !recent_dialog.is_empty() {
+        let mut lines = Vec::with_capacity(recent_dialog.len());
+        let mut total_chars = 0usize;
+        // Keep newest entries within a safe total character budget (~16k chars).
+        for &idx in recent_dialog.iter().rev() {
             let m = &messages[idx];
-            let speaker = match m.role.as_str() {
-                "user" => "User",
-                "system" => "System",
-                _ => "Agent",
-            };
-            lines.push(format!("{}: {}", speaker, clamp_chars(&m.text, 320)));
+            let speaker = if m.role == "user" { "User" } else { "Agent" };
+            let line = format!("{}: {}", speaker, clamp_chars(&m.text, 280));
+            let lc = line.chars().count() + 1;
+            if total_chars + lc > 16_000 && !lines.is_empty() {
+                break;
+            }
+            total_chars += lc;
+            lines.push(line);
         }
-        out.push(format!("【关键对话与进展】\n{}", lines.join("\n")));
-    }
-
-    if !recent_actions.is_empty() {
-        let tail: Vec<String> = recent_actions
-            .into_iter()
-            .rev()
-            .take(6)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        out.push(format!("【最近操作】{}", tail.join(" -> ")));
+        lines.reverse();
+        out.push(format!("【最近对话（仅用户指令与 AI 文字回复）】\n{}", lines.join("\n")));
     }
 
     out.join("\n\n")
@@ -584,9 +563,10 @@ mod tests {
         let transcript = build_summary_input_transcript(&msgs);
         assert!(transcript.contains("帮我获取星琼，优先打货币战争"));
         assert!(transcript.contains("已进入活动主界面"));
-        // Action spam must be collapsed to only the last 6 actions, not all 80.
+        // Concrete mouse/keyboard operations (`执行：...`) must be strictly excluded from summary input.
         assert!(!transcript.contains("click(leftx1@100,0)"));
-        assert!(transcript.contains("click(leftx1@100,79)"));
+        assert!(!transcript.contains("click(leftx1@100,79)"));
+        assert!(!transcript.contains("执行："));
 
         let payload = build_summary_payload(&transcript);
         assert_eq!(payload["model"], "gpt-6.3-astra");

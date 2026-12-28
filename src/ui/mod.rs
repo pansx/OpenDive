@@ -141,6 +141,8 @@ struct RunningSession {
     ui_rx: mpsc::UnboundedReceiver<UiEvent>,
     is_desktop: bool,
     phase: UiPhase,
+    record_override: Option<bool>,
+    auto_continue_override: Option<bool>,
 }
 
 struct AppState {
@@ -477,6 +479,8 @@ impl AppState {
                 ui_rx,
                 is_desktop,
                 phase: init_phase.clone(),
+                record_override,
+                auto_continue_override,
             },
         );
         self.sync_pill_phase();
@@ -680,7 +684,11 @@ impl AppState {
             let auto_continue = cmd.auto_continue;
             let reset = cmd.reset;
             if !reset {
-                if let Some(rs) = self.sessions.get(&conversation_id) {
+                if let Some(rs) = self.sessions.get_mut(&conversation_id) {
+                    rs.record_override = if record { Some(true) } else { rs.record_override };
+                    if auto_continue.is_some() {
+                        rs.auto_continue_override = auto_continue;
+                    }
                     if rs
                         .handle
                         .steer_with_options(text.clone(), record, auto_continue)
@@ -755,6 +763,7 @@ impl AppState {
             }
         }
         let mut finished_ids: Vec<(String, UiPhase)> = Vec::new();
+        let mut auto_reset_ids: Vec<(String, String)> = Vec::new();
         for (cid, ev) in drained {
             match ev {
                 UiEvent::Connecting(msg) => {
@@ -838,6 +847,9 @@ impl AppState {
                     }
                     self.sync_pill_phase();
                 }
+                UiEvent::AutoReset { reason } => {
+                    auto_reset_ids.push((cid, reason));
+                }
                 UiEvent::Finished(msg) => {
                     if !matches!(msg.as_str(), "" | "Done" | "Stopped" | "Disconnected" | "Cancelled") {
                         self.shared.push_agent_message_for(&cid, "system", msg.clone());
@@ -850,6 +862,26 @@ impl AppState {
                     finished_ids.push((cid, UiPhase::Error(msg)));
                 }
             }
+        }
+        for (cid, _reason) in auto_reset_ids {
+            let (rec_ov, ac_ov) = self
+                .sessions
+                .remove(&cid)
+                .map(|rs| (rs.record_override, rs.auto_continue_override))
+                .unwrap_or((None, None));
+            let prior_history: Vec<_> = self
+                .shared
+                .agent_history()
+                .into_iter()
+                .filter(|item| item.conversation_id == cid && item.role != "recording")
+                .collect();
+            self.start_session_with_history(
+                cid,
+                String::new(),
+                prior_history,
+                rec_ov,
+                ac_ov,
+            );
         }
         if !finished_ids.is_empty() {
             let cur_id = self.shared.current_conversation_id();

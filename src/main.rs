@@ -556,6 +556,7 @@ fn run_headless(args: CliArgs, shared: Arc<SharedAppState>) -> i32 {
                     ),
                 ),
                 UiEvent::Finished(s) => logx::info("STATE", &format!("Finished: {}", s)),
+                UiEvent::AutoReset { reason } => logx::info("STATE", &format!("AutoReset: {}", reason)),
                 UiEvent::Error(e) => logx::error("STATE", &format!("Error: {}", e)),
             }
         }
