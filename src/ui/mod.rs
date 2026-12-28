@@ -140,6 +140,8 @@ struct RunningSession {
     handle: SessionHandle,
     ui_rx: mpsc::UnboundedReceiver<UiEvent>,
     is_desktop: bool,
+    target_binding: Option<crate::core::target::TargetBindingKey>,
+    target_label: String,
     phase: UiPhase,
     record_override: Option<bool>,
     auto_continue_override: Option<bool>,
@@ -397,10 +399,18 @@ impl AppState {
         record_override: Option<bool>,
         auto_continue_override: Option<bool>,
     ) {
-        // Stop any previous run of this same logical conversation.
+        // Stop any previous run of this same logical conversation and clear stale frames.
         self.stop_session_for(&conversation_id);
+        self.shared.clear_latest_frame_for(&conversation_id);
 
         let bound = self.shared.target.current_for(&conversation_id);
+        let target_binding = bound
+            .as_ref()
+            .map(|b| crate::core::target::TargetBindingKey {
+                hwnd: b.hwnd,
+                mode: b.mode,
+            });
+        let target_label = self.shared.target.describe_binding_for(&conversation_id);
         let is_desktop = bound.is_none() && self.opts.window_title.is_none();
         if is_desktop {
             // Only one foreground desktop session may control the physical mouse at a time;
@@ -478,6 +488,8 @@ impl AppState {
                 },
                 ui_rx,
                 is_desktop,
+                target_binding,
+                target_label,
                 phase: init_phase.clone(),
                 record_override,
                 auto_continue_override,
@@ -553,6 +565,43 @@ impl AppState {
         let cur_id = self.shared.current_conversation_id();
         if let Some(rs) = self.sessions.get(&cur_id) {
             if !text.is_empty() {
+                let now_binding = self.shared.target.binding_key_for(&cur_id);
+                if self.opts.window_title.is_none() && now_binding != rs.target_binding {
+                    let old_label = rs.target_label.clone();
+                    let new_label = self.shared.target.describe_binding_for(&cur_id);
+                    let rec_ov = rs.record_override;
+                    let ac_ov = rs.auto_continue_override;
+                    self.clear_edit_text();
+                    self.shared.push_agent_message_for(&cur_id, "user", text.clone());
+                    self.shared.push_agent_message_for(
+                        &cur_id,
+                        "system",
+                        format!(
+                            "检测到绑定方式已变更（{} → {}），已切换目标并重启会话",
+                            old_label, new_label
+                        ),
+                    );
+                    let mut prior_history: Vec<_> = self
+                        .shared
+                        .agent_history()
+                        .into_iter()
+                        .filter(|item| item.conversation_id == cur_id && item.role != "recording")
+                        .collect();
+                    if prior_history
+                        .last()
+                        .is_some_and(|m| m.role == "system" && m.text.starts_with("检测到绑定方式已变更"))
+                    {
+                        prior_history.pop();
+                    }
+                    if prior_history
+                        .last()
+                        .is_some_and(|m| m.role == "user" && m.text == text)
+                    {
+                        prior_history.pop();
+                    }
+                    self.start_session_with_history(cur_id, text, prior_history, rec_ov, ac_ov);
+                    return;
+                }
                 rs.handle.steer(text);
                 self.clear_edit_text();
             }
@@ -681,10 +730,52 @@ impl AppState {
             let conversation_id = cmd.conversation_id;
             let text = cmd.text;
             let record = cmd.record;
-            let auto_continue = cmd.auto_continue;
+            let mut auto_continue = cmd.auto_continue;
+            let mut record_override = if record { Some(true) } else { None };
             let reset = cmd.reset;
+            let now_binding = self.shared.target.binding_key_for(&conversation_id);
             if !reset {
-                if let Some(rs) = self.sessions.get_mut(&conversation_id) {
+                let binding_changed = self
+                    .sessions
+                    .get(&conversation_id)
+                    .map(|rs| self.opts.window_title.is_none() && now_binding != rs.target_binding)
+                    .unwrap_or(false);
+                if binding_changed {
+                    let (old_label, prev_rec, prev_ac) = self
+                        .sessions
+                        .get(&conversation_id)
+                        .map(|rs| {
+                            (
+                                rs.target_label.clone(),
+                                rs.record_override,
+                                rs.auto_continue_override,
+                            )
+                        })
+                        .unwrap_or_else(|| ("未知模式".to_string(), None, None));
+                    let new_label = self.shared.target.describe_binding_for(&conversation_id);
+                    if record_override.is_none() {
+                        record_override = prev_rec;
+                    }
+                    if auto_continue.is_none() {
+                        auto_continue = prev_ac;
+                    }
+                    self.stop_session_for(&conversation_id);
+                    self.shared.push_agent_message_for(
+                        &conversation_id,
+                        "system",
+                        format!(
+                            "检测到绑定方式已变更（{} → {}），已切换目标并重启会话",
+                            old_label, new_label
+                        ),
+                    );
+                    logx::info(
+                        "WEB",
+                        &format!(
+                            "Binding changed on user input for live session {} ({} -> {}); restarting session to apply new target",
+                            conversation_id, old_label, new_label
+                        ),
+                    );
+                } else if let Some(rs) = self.sessions.get_mut(&conversation_id) {
                     rs.record_override = if record { Some(true) } else { rs.record_override };
                     if auto_continue.is_some() {
                         rs.auto_continue_override = auto_continue;
@@ -725,8 +816,14 @@ impl AppState {
                 .into_iter()
                 .filter(|item| item.conversation_id == conversation_id && item.role != "recording")
                 .collect();
-            // Exclude the just-enqueued latest user message at the tail (if `text` is non-empty)
-            // so `prior_history` contains only earlier turns to summarize.
+            // Exclude any trailing binding-switch system notice + the just-enqueued latest user
+            // message so `prior_history` contains only earlier turns to summarize.
+            if session_history
+                .last()
+                .is_some_and(|m| m.role == "system" && m.text.starts_with("检测到绑定方式已变更"))
+            {
+                session_history.pop();
+            }
             if !text.trim().is_empty()
                 && session_history
                     .last()
@@ -751,7 +848,7 @@ impl AppState {
                 conversation_id,
                 text,
                 session_history,
-                if record { Some(true) } else { None },
+                record_override,
                 auto_continue,
             );
         }
@@ -864,11 +961,37 @@ impl AppState {
             }
         }
         for (cid, _reason) in auto_reset_ids {
-            let (rec_ov, ac_ov) = self
+            let (rec_ov, ac_ov, old_binding, old_label) = self
                 .sessions
                 .remove(&cid)
-                .map(|rs| (rs.record_override, rs.auto_continue_override))
-                .unwrap_or((None, None));
+                .map(|rs| {
+                    (
+                        rs.record_override,
+                        rs.auto_continue_override,
+                        rs.target_binding,
+                        rs.target_label,
+                    )
+                })
+                .unwrap_or((None, None, None, "前台模式（全屏桌面）".to_string()));
+            let now_binding = self.shared.target.binding_key_for(&cid);
+            if self.opts.window_title.is_none() && now_binding != old_binding {
+                let new_label = self.shared.target.describe_binding_for(&cid);
+                logx::info(
+                    "UI",
+                    &format!(
+                        "Auto-reset detected binding change for session {} ({} -> {}); switching target",
+                        cid, old_label, new_label
+                    ),
+                );
+                self.shared.push_agent_message_for(
+                    &cid,
+                    "system",
+                    format!(
+                        "自动重置检测到绑定方式已变更（{} → {}），已切换目标继续运行",
+                        old_label, new_label
+                    ),
+                );
+            }
             let prior_history: Vec<_> = self
                 .shared
                 .agent_history()

@@ -75,6 +75,14 @@ pub struct BoundTarget {
     pub mode: TargetBindMode,
 }
 
+/// Compact identity of a session's active target binding (`None` = foreground desktop).
+/// Used to detect live foreground/background/mode/window changes on user input or auto-reset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetBindingKey {
+    pub hwnd: usize,
+    pub mode: TargetBindMode,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct PersistedTarget {
     hwnd: usize,
@@ -917,6 +925,29 @@ impl TargetManager {
         map.get(&key)?.hook.clone()
     }
 
+    /// Returns the comparable target-binding key for `session_id` (`None` = foreground desktop).
+    pub fn binding_key_for(&self, session_id: &str) -> Option<TargetBindingKey> {
+        self.current_for(session_id).map(|b| TargetBindingKey {
+            hwnd: b.hwnd,
+            mode: b.mode,
+        })
+    }
+
+    /// Human-readable description of the current binding mode/window for `session_id`.
+    pub fn describe_binding_for(&self, session_id: &str) -> String {
+        match self.current_for(session_id) {
+            None => "前台模式（全屏桌面）".to_string(),
+            Some(b) => {
+                let name = if b.exe_name.is_empty() {
+                    b.title.as_str()
+                } else {
+                    b.exe_name.as_str()
+                };
+                format!("后台 {} [{}] (0x{:X})", b.mode.as_str(), name, b.hwnd)
+            }
+        }
+    }
+
     pub fn status_json_for(&self, session_id: &str) -> Value {
         let key = normalize_session_key(session_id);
         let Some(bound) = self.current_for(&key) else {
@@ -1048,6 +1079,23 @@ mod tests {
         assert!(mgr.bind_for("conv-a", 12345, TargetBindMode::Desktop).is_err());
         assert!(mgr.current_for("conv-b").is_none());
         assert_eq!(mgr.all_statuses_json(), json!({}));
+        assert_eq!(mgr.binding_key_for("conv-a"), None);
+        assert_eq!(mgr.describe_binding_for("conv-a"), "前台模式（全屏桌面）");
+        let k1 = TargetBindingKey {
+            hwnd: 0x100,
+            mode: TargetBindMode::WgcMsg,
+        };
+        let k2 = TargetBindingKey {
+            hwnd: 0x100,
+            mode: TargetBindMode::NativeHook,
+        };
+        let k3 = TargetBindingKey {
+            hwnd: 0x200,
+            mode: TargetBindMode::NativeHook,
+        };
+        assert_ne!(None, Some(k1));
+        assert_ne!(k1, k2);
+        assert_ne!(k2, k3);
     }
 
     #[test]

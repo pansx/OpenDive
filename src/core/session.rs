@@ -284,6 +284,7 @@ pub async fn run_session(
     } else {
         cfg.conversation_id.clone()
     };
+    let run_gen = shared_state.begin_session_run(&conv_id);
 
     let emit = |ev: UiEvent| {
         let _ = ui_tx.send(ev);
@@ -340,7 +341,7 @@ pub async fn run_session(
 
     // Target window resolution: explicit CLI `--window-title` takes precedence, otherwise
     // automatically use any window currently bound via `SharedAppState.target`.
-    let (target_hwnd, src_ox, src_oy, src_w, src_h, effective_window_title) =
+    let (target_hwnd, initial_binding, src_ox, src_oy, src_w, src_h, effective_window_title) =
         if let Some(ref title) = cfg.window_title {
             let wtitle = win32::wide(title);
             let hwnd = unsafe { win32::FindWindowW(std::ptr::null(), wtitle.as_ptr()) };
@@ -368,10 +369,14 @@ pub async fn run_session(
                 "WIN",
                 &format!("Attached HWND {:p} '{}' ({}x{})", hwnd, title, ww, hh),
             );
-            (Some(hwnd as usize), 0, 0, ww, hh, Some(title.clone()))
+            (Some(hwnd as usize), None, 0, 0, ww, hh, Some(title.clone()))
         } else if let Some(bound) = shared_state.target.current_for(&conv_id) {
             let ww = bound.client_w.max(1);
             let hh = bound.client_h.max(1);
+            let binding_key = crate::core::target::TargetBindingKey {
+                hwnd: bound.hwnd,
+                mode: bound.mode,
+            };
             logx::info(
                 "WIN",
                 &format!(
@@ -386,11 +391,25 @@ pub async fn run_session(
                     bound.mode.effective_mode().as_str()
                 ),
             );
-            (Some(bound.hwnd), 0, 0, ww, hh, Some(bound.title))
+            (
+                Some(bound.hwnd),
+                Some(binding_key),
+                0,
+                0,
+                ww,
+                hh,
+                Some(bound.title),
+            )
         } else {
             let geo = capture::primary_monitor_geometry();
-            (None, geo.origin_x, geo.origin_y, geo.width, geo.height, None)
+            (None, None, geo.origin_x, geo.origin_y, geo.width, geo.height, None)
         };
+    let binding_changed = || -> bool {
+        if cfg.window_title.is_some() {
+            return false;
+        }
+        shared_state.target.binding_key_for(&conv_id) != initial_binding
+    };
 
     // Optional full-lifecycle Recorder (saves video.h264, recording.mp4, video_frames.jsonl, audio.wav, events.jsonl, manifest.json)
     let recordings_base_dir = shared_state.recordings_base_dir(cfg.debug_dir.as_deref());
@@ -450,6 +469,7 @@ pub async fn run_session(
     struct RecordingCleanupGuard {
         shared: Arc<SharedAppState>,
         conv_id: String,
+        run_gen: u64,
         recorder: LiveRecorder,
     }
     impl Drop for RecordingCleanupGuard {
@@ -458,12 +478,15 @@ pub async fn run_session(
                 self.recorder
                     .finalize_sync(json!({ "interrupted": true }));
             }
-            self.shared.set_recording_status_for(&self.conv_id, None);
+            if self.shared.is_current_session_run(&self.conv_id, self.run_gen) {
+                self.shared.set_recording_status_for(&self.conv_id, None);
+            }
         }
     }
     let _rec_guard = RecordingCleanupGuard {
         shared: shared_state.clone(),
         conv_id: conv_id.clone(),
+        run_gen,
         recorder: recorder.clone(),
     };
 
@@ -1222,6 +1245,15 @@ pub async fn run_session(
                         .and_then(|g| g.clone())
                         .unwrap_or_default();
                     if crate::core::autocontinue::should_auto_continue(&last_msg) {
+                        if binding_changed() {
+                            let reason = format!(
+                                "自动继续前检测到绑定方式已变更为 {}，自动重置并切换目标",
+                                shared_state.target.describe_binding_for(&conv_id)
+                            );
+                            logx::info("SESSION", &reason);
+                            auto_reset_reason = Some(reason);
+                            break;
+                        }
                         last_auto_seq = seq;
                         let msg_val = json!({
                             "type": "input.text.append",
@@ -1311,6 +1343,15 @@ pub async fn run_session(
 
                     match verdict {
                         Some(true) => {
+                            if binding_changed() {
+                                let reason = format!(
+                                    "闲置自动继续前检测到绑定方式已变更为 {}，自动重置并切换目标",
+                                    shared_state.target.describe_binding_for(&conv_id)
+                                );
+                                logx::info("SESSION", &reason);
+                                auto_reset_reason = Some(reason);
+                                break;
+                            }
                             let msg_val = json!({
                                 "type": "input.text.append",
                                 "event_id": format!("evt_{}", &Uuid::new_v4().simple().to_string()[..12]),
@@ -1600,7 +1641,10 @@ pub async fn run_session(
         "finished": summary.finished,
         "error": summary.error,
     }));
-    shared_state.set_recording_status_for(&conv_id, None);
+    if shared_state.is_current_session_run(&conv_id, run_gen) {
+        shared_state.set_recording_status_for(&conv_id, None);
+        shared_state.clear_latest_frame_for(&conv_id);
+    }
     if let Some(dir) = finalized_dir {
         push_recording_chat_notice(&shared_state, &conv_id, &dir);
     }
@@ -1609,17 +1653,26 @@ pub async fn run_session(
     // restarted session starts from a clean lock & capture state.
     drop(_session_input_lock);
 
+    let still_current = shared_state.is_current_session_run(&conv_id, run_gen);
     if let Some(reason) = auto_reset_reason.filter(|_| !stop_flag.load(Ordering::Relaxed)) {
-        shared_state.set_live_status_for(&conv_id, "Connecting", None, None);
+        if still_current {
+            shared_state.set_live_status_for(&conv_id, "Connecting", None, None);
+        }
         emit(UiEvent::AutoReset { reason });
     } else if summary.finished {
-        shared_state.set_live_status_for(&conv_id, "Done", None, None);
+        if still_current {
+            shared_state.set_live_status_for(&conv_id, "Done", None, None);
+        }
         emit(UiEvent::Finished("Done".to_string()));
     } else if stop_flag.load(Ordering::Relaxed) {
-        shared_state.set_live_status_for(&conv_id, "Stopped", None, None);
+        if still_current {
+            shared_state.set_live_status_for(&conv_id, "Stopped", None, None);
+        }
         emit(UiEvent::Finished("Stopped".to_string()));
     } else {
-        shared_state.set_live_status_for(&conv_id, "Disconnected", None, None);
+        if still_current {
+            shared_state.set_live_status_for(&conv_id, "Disconnected", None, None);
+        }
         emit(UiEvent::Finished("Disconnected".to_string()));
     }
     summary

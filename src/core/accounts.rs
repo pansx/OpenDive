@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
@@ -313,6 +314,8 @@ pub struct SharedAppState {
     pub ocr_pool: Arc<OcrWorkerPool>,
     pub target: Arc<TargetManager>,
     pub direct_input: Arc<DirectInputController>,
+    next_session_run_gen: AtomicU64,
+    active_session_run_gen: Mutex<HashMap<String, u64>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -363,7 +366,29 @@ impl SharedAppState {
             ocr_pool,
             target,
             direct_input,
+            next_session_run_gen: AtomicU64::new(1),
+            active_session_run_gen: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Registers a new live execution generation for `conversation_id` so a dying older
+    /// `run_session` cannot overwrite the replacement session's live status or frame slot.
+    pub fn begin_session_run(&self, conversation_id: &str) -> u64 {
+        let gen = self.next_session_run_gen.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut map) = self.active_session_run_gen.lock() {
+            map.insert(conversation_id.to_string(), gen);
+        }
+        gen
+    }
+
+    /// Returns `true` if `run_gen` is still the latest registered run for `conversation_id`.
+    pub fn is_current_session_run(&self, conversation_id: &str, run_gen: u64) -> bool {
+        self.active_session_run_gen
+            .lock()
+            .ok()
+            .and_then(|map| map.get(conversation_id).copied())
+            .map(|cur| cur == run_gen)
+            .unwrap_or(true)
     }
 
     pub fn current_conversation_id(&self) -> String {
