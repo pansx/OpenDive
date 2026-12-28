@@ -726,13 +726,6 @@ impl AppState {
             {
                 session_history.pop();
             }
-            if reset {
-                self.shared.push_agent_message_for(
-                    &conversation_id,
-                    "system",
-                    "已重置会话（历史记录保留），正在用 gpt-6.3-astra (low) 总结前文…".to_string(),
-                );
-            }
             logx::info(
                 "WEB",
                 &format!(

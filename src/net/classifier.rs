@@ -24,7 +24,8 @@ const CLASSIFIER_MODEL: &str = "gpt-5.6-luna";
 /// Account-pool model used to compactly summarize prior conversation history on session reset/resume.
 pub const SUMMARY_MODEL: &str = "gpt-6.3-astra";
 pub const SUMMARY_REASONING_EFFORT: &str = "low";
-pub const SUMMARY_NOTICE_PREFIX: &str = "已用 gpt-6.3-astra (low) 总结前文作为新会话提示词：\n";
+pub const SUMMARY_NOTICE_PREFIX: &str =
+    "已重置会话（历史保留，AI 仅携带以下 gpt-6.3-astra low 总结）：\n";
 const SUMMARY_MAX_OUTPUT_CHARS: usize = 480;
 
 const SUMMARY_SYSTEM_PROMPT: &str = "\
@@ -280,11 +281,31 @@ pub fn build_summary_input_transcript(messages: &[AgentChatMessage]) -> String {
         out.push(format!("【上一次重置总结】\n{}", clamp_chars(prev, 600)));
     }
 
-    // Merge recent human instructions, meaningful agent text updates, and system notices in chronological order.
+    // If there was a previous reset summary, roll forward from it: only merge timeline messages
+    // strictly after `last_prior_summary_idx` so repeated resets never re-digest stale chatter.
+    let after_idx = last_prior_summary_idx.map(|i| i + 1).unwrap_or(0);
     let mut timeline: Vec<usize> = Vec::new();
-    timeline.extend(user_indices.into_iter().rev().take(12));
-    timeline.extend(agent_notes.into_iter().rev().take(16));
-    timeline.extend(system_notes.into_iter().rev().take(4));
+    timeline.extend(
+        user_indices
+            .into_iter()
+            .filter(|&i| i >= after_idx)
+            .rev()
+            .take(12),
+    );
+    timeline.extend(
+        agent_notes
+            .into_iter()
+            .filter(|&i| i >= after_idx)
+            .rev()
+            .take(16),
+    );
+    timeline.extend(
+        system_notes
+            .into_iter()
+            .filter(|&i| i >= after_idx)
+            .rev()
+            .take(4),
+    );
     timeline.sort_unstable();
     timeline.dedup();
 

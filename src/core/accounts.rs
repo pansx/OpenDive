@@ -574,7 +574,7 @@ impl SharedAppState {
                     .unwrap_or_default()
                     .as_millis(),
             });
-            trim_agent_chat_per_session(&mut chat, 300, 30);
+            trim_agent_chat_per_session(&mut chat, 1000, 30);
             let _ = fs::write(&self.agent_history_path, serde_json::to_vec_pretty(&*chat).unwrap_or_default());
         }
     }

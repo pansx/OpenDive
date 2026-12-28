@@ -528,15 +528,10 @@ pub async fn run_session(
                 );
                 let latest = cfg.prompt.trim();
                 if latest.is_empty() {
-                    format!(
-                        "请基于以下前文总结继续完成当前任务：\n\n{}\n\n请直接从当前画面继续执行下一步。",
-                        summary_text
-                    )
+                    // Pure reset: hand ONLY the concise gpt-6.3-astra (low) summary to the fresh session.
+                    summary_text
                 } else {
-                    format!(
-                        "请基于以下前文总结继续当前任务：\n\n{}\n\n用户最新指令：{}",
-                        summary_text, latest
-                    )
+                    format!("{}\n\n最新指令：{}", summary_text, latest)
                 }
             }
             Err(e) => {
