@@ -33,6 +33,14 @@ fn is_ignored_hit_child_class(class_name: &str) -> bool {
     class_name.eq_ignore_ascii_case("Intermediate D3D Window")
 }
 
+/// Matches Win32 real mouse hit-testing rules for child windows:
+/// hidden windows, `WS_DISABLED` (`IsWindowEnabled == 0`, e.g. MuMu's cross-process `nemuwin`
+/// render surface embedded inside an enabled Qt5 `MuMuNxDevice` input canvas), and
+/// `WS_EX_TRANSPARENT` click-through overlays never receive mouse input.
+fn is_hit_child_interactive(visible: bool, enabled: bool, ex_style: u32) -> bool {
+    visible && enabled && (ex_style & win32::WS_EX_TRANSPARENT) == 0
+}
+
 /// Pure tie-breaker for `hit_child`: smaller area always wins; on equal area only a strictly
 /// deeper nested descendant replaces the current best (preserving Windows top-to-bottom Z-order
 /// among equal-area siblings such as Chrome's `Chrome_RenderWidgetHostHWND` vs `Intermediate D3D Window`,
@@ -58,7 +66,10 @@ pub fn hit_child(root: win32::HWND, cx: i32, cy: i32) -> (win32::HWND, i32, i32)
     }
     unsafe extern "system" fn cb(ch: win32::HWND, lp: win32::LPARAM) -> win32::BOOL {
         let ctx = &mut *(lp as *mut Ctx);
-        if win32::IsWindowVisible(ch) == 0 {
+        let visible = win32::IsWindowVisible(ch) != 0;
+        let enabled = win32::IsWindowEnabled(ch) != 0;
+        let ex_style = win32::GetWindowLongPtrW(ch, win32::GWL_EXSTYLE) as usize as u32;
+        if !is_hit_child_interactive(visible, enabled, ex_style) {
             return 1;
         }
         let mut cls_buf = [0u16; 64];
@@ -217,5 +228,10 @@ mod tests {
         assert!(is_better_child_candidate(400 * 300, 1, area, 3));
         assert!(is_ignored_hit_child_class("Intermediate D3D Window"));
         assert!(!is_ignored_hit_child_class("Chrome_RenderWidgetHostHWND"));
+        // Disabled child (e.g. MuMu nemuwin WS_DISABLED) and WS_EX_TRANSPARENT overlays must be skipped.
+        assert!(is_hit_child_interactive(true, true, 0));
+        assert!(!is_hit_child_interactive(true, false, 0));
+        assert!(!is_hit_child_interactive(false, true, 0));
+        assert!(!is_hit_child_interactive(true, true, win32::WS_EX_TRANSPARENT));
     }
 }
