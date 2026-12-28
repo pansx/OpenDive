@@ -1236,6 +1236,23 @@ pub async fn run_session(
             + auto_continues as usize;
         if session_items >= AUTO_RESET_MESSAGE_LIMIT && !bg_summary_started {
             bg_summary_started = true;
+            let prior_snapshot: Vec<AgentChatMessage> = shared_state
+                .agent_history()
+                .into_iter()
+                .filter(|item| item.conversation_id == conv_id && item.role != "recording")
+                .collect();
+            if let Some(reused) =
+                crate::net::classifier::reusable_previous_summary(&prior_snapshot)
+            {
+                let reason = format!(
+                    "单次 Skydive 会话已达 {} 条，本轮无新对话内容，直接沿用上一轮总结（0 耗时、0 额外额度）并立即重置",
+                    session_items
+                );
+                logx::info("SESSION", &reason);
+                precomputed_summary = Some(reused);
+                auto_reset_reason = Some(reason);
+                break;
+            }
             logx::info(
                 "SESSION",
                 &format!(
@@ -1246,11 +1263,6 @@ pub async fn run_session(
                     crate::net::classifier::SUMMARY_REASONING_EFFORT
                 ),
             );
-            let prior_snapshot: Vec<AgentChatMessage> = shared_state
-                .agent_history()
-                .into_iter()
-                .filter(|item| item.conversation_id == conv_id && item.role != "recording")
-                .collect();
             let shared_bg = shared_state.clone();
             let (tx, rx) = tokio::sync::oneshot::channel::<String>();
             pending_summary_rx = Some(rx);

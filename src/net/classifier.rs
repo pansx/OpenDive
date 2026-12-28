@@ -433,12 +433,56 @@ fn parse_sse_text(body: &str) -> Result<String, String> {
     Ok(clamp_chars(trimmed, SUMMARY_MAX_OUTPUT_CHARS))
 }
 
+/// Returns the previous reset summary directly when neither the user nor Skydive sent any new
+/// spoken/text dialogue after that summary (e.g., 300 pure `执行：...` mouse/keyboard operations),
+/// avoiding wasted GPT tokens and latency.
+pub fn reusable_previous_summary(messages: &[AgentChatMessage]) -> Option<String> {
+    let (last_idx, prev_summary) = messages.iter().enumerate().rev().find_map(|(idx, m)| {
+        if m.role != "system" {
+            return None;
+        }
+        let body = m.text.trim().strip_prefix(SUMMARY_NOTICE_PREFIX)?.trim();
+        if body.is_empty() {
+            return None;
+        }
+        Some((idx, body.to_string()))
+    })?;
+
+    let has_new_dialogue = messages[last_idx + 1..].iter().any(|m| {
+        let txt = m.text.trim();
+        if txt.is_empty() {
+            return false;
+        }
+        match m.role.as_str() {
+            "user" => true,
+            "agent" => !is_action_line(m),
+            _ => false,
+        }
+    });
+
+    if has_new_dialogue {
+        None
+    } else {
+        Some(prev_summary)
+    }
+}
+
 /// Summarizes prior conversation history using `gpt-6.3-astra` (`reasoning.effort = "low"`)
 /// via the local account pool or configured remote CPA backend.
 pub async fn summarize_history_with_pool(
     shared: &Arc<SharedAppState>,
     prior_messages: &[AgentChatMessage],
 ) -> Result<String, String> {
+    if let Some(reused) = reusable_previous_summary(prior_messages) {
+        logx::info(
+            "SUMMARY",
+            &format!(
+                "No new user/AI dialogue since last summary; reusing previous summary ({} chars, 0 API calls)",
+                reused.chars().count()
+            ),
+        );
+        return Ok(reused);
+    }
     let transcript = build_summary_input_transcript(prior_messages);
     if transcript.trim().is_empty() {
         return Err("No prior messages to summarize".to_string());
@@ -577,6 +621,76 @@ mod tests {
         assert!(fallback.contains("帮我获取星琼，优先打货币战争"));
         assert!(fallback.contains("已进入活动主界面"));
         assert!(!fallback.contains("执行：click"));
+    }
+
+    #[test]
+    fn reuses_previous_summary_when_no_new_dialogue_occurred() {
+        let prev = "继续自动游玩《绝区零》，推进战斗并领取奖励。";
+        let mut msgs = vec![
+            AgentChatMessage {
+                id: 1,
+                role: "user".to_string(),
+                text: "帮我自动打绝区零".to_string(),
+                session_id: None,
+                conversation_id: "c1".to_string(),
+                timestamp_ms: 1,
+            },
+            AgentChatMessage {
+                id: 2,
+                role: "system".to_string(),
+                text: format!("{}{}", SUMMARY_NOTICE_PREFIX, prev),
+                session_id: None,
+                conversation_id: "c1".to_string(),
+                timestamp_ms: 2,
+            },
+        ];
+        // No prior summary case
+        assert_eq!(reusable_previous_summary(&msgs[..1]), None);
+
+        // 300 concrete actions + auto-continue nudges, zero user/AI text -> reuse directly!
+        for i in 0..300 {
+            msgs.push(AgentChatMessage {
+                id: 3 + i,
+                role: "agent".to_string(),
+                text: format!("执行：click(leftx1@640,{i})"),
+                session_id: None,
+                conversation_id: "c1".to_string(),
+                timestamp_ms: (3 + i) as u128,
+            });
+        }
+        msgs.push(AgentChatMessage {
+            id: 400,
+            role: "auto".to_string(),
+            text: "继续（自动继续 #1 · 静默闲置 15 秒自动唤醒）".to_string(),
+            session_id: None,
+            conversation_id: "c1".to_string(),
+            timestamp_ms: 400,
+        });
+        assert_eq!(reusable_previous_summary(&msgs).as_deref(), Some(prev));
+
+        // Once Skydive speaks text -> must re-summarize!
+        let mut with_ai = msgs.clone();
+        with_ai.push(AgentChatMessage {
+            id: 401,
+            role: "agent".to_string(),
+            text: "本关已通关，准备进入下一章".to_string(),
+            session_id: None,
+            conversation_id: "c1".to_string(),
+            timestamp_ms: 401,
+        });
+        assert_eq!(reusable_previous_summary(&with_ai), None);
+
+        // Once user speaks -> must re-summarize!
+        let mut with_user = msgs;
+        with_user.push(AgentChatMessage {
+            id: 402,
+            role: "user".to_string(),
+            text: "改去打空洞零".to_string(),
+            session_id: None,
+            conversation_id: "c1".to_string(),
+            timestamp_ms: 402,
+        });
+        assert_eq!(reusable_previous_summary(&with_user), None);
     }
 
     #[test]
