@@ -347,6 +347,17 @@ fn main() {
     }
 
     let shared = Arc::new(SharedAppState::load_or_init());
+    if !is_cli_script && !args.cpa_server {
+        let targets_path = shared.store.lock().unwrap().data_dir().join("session_targets.json");
+        shared.target.enable_persistence(targets_path);
+        let restored = shared.target.restore_persisted_targets();
+        if restored > 0 {
+            logx::info(
+                "TARGET",
+                &format!("Auto-restored {} persisted background window target(s) on startup", restored),
+            );
+        }
+    }
 
     if is_cli_script {
         win32::enable_dpi_awareness();

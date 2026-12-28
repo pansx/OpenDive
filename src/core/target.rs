@@ -75,6 +75,16 @@ pub struct BoundTarget {
     pub mode: TargetBindMode,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistedTarget {
+    hwnd: usize,
+    pid: u32,
+    exe_name: String,
+    title: String,
+    class_name: String,
+    mode: TargetBindMode,
+}
+
 fn read_window_title(hwnd: win32::HWND) -> String {
     let mut buf = [0u16; 512];
     let n = unsafe { win32::GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
@@ -340,6 +350,8 @@ pub struct TargetManager {
     /// Weak pool keyed by `(pid, hwnd)` so multiple sessions referencing the same process share
     /// a single `BgHookController` and cleanly unload when the last session unbinds.
     hook_pool: Mutex<HashMap<(u32, usize), Weak<BgHookController>>>,
+    persist_path: Mutex<Option<PathBuf>>,
+    persisted: Mutex<HashMap<String, PersistedTarget>>,
 }
 
 impl Default for TargetManager {
@@ -353,7 +365,161 @@ impl TargetManager {
         Self {
             sessions: Mutex::new(HashMap::new()),
             hook_pool: Mutex::new(HashMap::new()),
+            persist_path: Mutex::new(None),
+            persisted: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Enables disk persistence for per-conversation bound HWNDs (`session_targets.json`)
+    /// and loads any previously saved records into memory without binding them yet.
+    pub fn enable_persistence(&self, path: PathBuf) {
+        let loaded: HashMap<String, PersistedTarget> = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        if let Ok(mut p) = self.persist_path.lock() {
+            *p = Some(path);
+        }
+        if let Ok(mut saved) = self.persisted.lock() {
+            *saved = loaded;
+        }
+    }
+
+    fn save_persisted(&self) {
+        let path = match self.persist_path.lock().ok().and_then(|p| p.clone()) {
+            Some(p) => p,
+            None => return,
+        };
+        let bytes = match self.persisted.lock() {
+            Ok(saved) => serde_json::to_vec_pretty(&*saved).unwrap_or_default(),
+            Err(_) => return,
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = std::fs::write(&path, bytes) {
+            logx::warn(
+                "TARGET",
+                &format!("Failed to persist session targets to {}: {}", path.display(), e),
+            );
+        }
+    }
+
+    fn record_persisted(&self, key: &str, bound: &BoundTarget, requested_mode: TargetBindMode) {
+        if let Ok(mut saved) = self.persisted.lock() {
+            saved.insert(
+                key.to_string(),
+                PersistedTarget {
+                    hwnd: bound.hwnd,
+                    pid: bound.pid,
+                    exe_name: bound.exe_name.clone(),
+                    title: bound.title.clone(),
+                    class_name: bound.class_name.clone(),
+                    mode: requested_mode,
+                },
+            );
+        }
+        self.save_persisted();
+    }
+
+    fn remove_persisted(&self, key: &str) {
+        let removed = self
+            .persisted
+            .lock()
+            .map(|mut saved| saved.remove(key).is_some())
+            .unwrap_or(false);
+        if removed {
+            self.save_persisted();
+        }
+    }
+
+    /// Auto-restores any persisted per-conversation HWND bindings whose exact window still exists
+    /// and belongs to the same PID or executable (guards against Win32 HWND reuse). Restored
+    /// windows always start in standby (unlocked) mode so human input is never blocked on boot.
+    pub fn restore_persisted_targets(&self) -> usize {
+        let snapshot: Vec<(String, PersistedTarget)> = self
+            .persisted
+            .lock()
+            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
+        let mut restored = 0usize;
+        for (cid, saved) in snapshot {
+            if saved.hwnd == 0 || saved.mode == TargetBindMode::Desktop {
+                continue;
+            }
+            let raw_hwnd = saved.hwnd as win32::HWND;
+            if unsafe { win32::IsWindow(raw_hwnd) } == 0 {
+                logx::info(
+                    "TARGET",
+                    &format!(
+                        "Saved HWND 0x{:X} [{}] '{}' for session {} no longer exists; skipping auto-restore",
+                        saved.hwnd, saved.exe_name, saved.title, cid
+                    ),
+                );
+                continue;
+            }
+            let class_name = read_window_class(raw_hwnd);
+            if class_name == OPENDIVE_PILL_CLASS {
+                continue;
+            }
+            if unsafe { win32::IsIconic(raw_hwnd) } != 0 {
+                logx::info(
+                    "TARGET",
+                    &format!(
+                        "Saved HWND 0x{:X} [{}] '{}' for session {} is minimized; skipping auto-restore",
+                        saved.hwnd, saved.exe_name, saved.title, cid
+                    ),
+                );
+                continue;
+            }
+            let (cw, ch) = read_client_size(raw_hwnd);
+            if cw <= 0 || ch <= 0 {
+                continue;
+            }
+            let mut pid: win32::DWORD = 0;
+            unsafe {
+                win32::GetWindowThreadProcessId(raw_hwnd, &mut pid);
+            }
+            let exe_name = read_process_exe_name(pid);
+            let identity_ok = (saved.pid != 0 && pid == saved.pid)
+                || (!saved.exe_name.is_empty() && exe_name.eq_ignore_ascii_case(&saved.exe_name));
+            if !identity_ok {
+                logx::warn(
+                    "TARGET",
+                    &format!(
+                        "Saved HWND 0x{:X} for session {} now belongs to pid={} [{}] instead of pid={} [{}]; skipping auto-restore",
+                        saved.hwnd, cid, pid, exe_name, saved.pid, saved.exe_name
+                    ),
+                );
+                continue;
+            }
+            match self.bind_for_with_lock(&cid, saved.hwnd, saved.mode, false) {
+                Ok(bound) => {
+                    restored += 1;
+                    logx::info(
+                        "TARGET",
+                        &format!(
+                            "Auto-restored saved HWND 0x{:X} [{}] '{}' for session {} (mode={})",
+                            bound.hwnd,
+                            bound.exe_name,
+                            bound.title,
+                            cid,
+                            bound.mode.as_str()
+                        ),
+                    );
+                }
+                Err(e) => {
+                    logx::warn(
+                        "TARGET",
+                        &format!(
+                            "Failed to auto-restore saved HWND 0x{:X} [{}] for session {}: {}",
+                            saved.hwnd, saved.exe_name, cid, e
+                        ),
+                    );
+                }
+            }
+        }
+        restored
     }
 
     fn acquire_or_attach_hook(
@@ -562,6 +728,7 @@ impl TargetManager {
             );
             Self::recompute_hook_lock_locked(&map, pid, hwnd, None);
         }
+        self.record_persisted(&key, &bound, mode);
         logx::info(
             "TARGET",
             &format!(
@@ -635,6 +802,7 @@ impl TargetManager {
                 ),
             );
         }
+        self.remove_persisted(&key);
     }
 
     /// Explicitly toggles preview-sandbox input lock for `session_id` (engaged during interactive
@@ -909,6 +1077,40 @@ mod tests {
         ]);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].hwnd, 0x440D6A);
+    }
+
+    #[test]
+    fn test_persisted_targets_skip_dead_hwnd_and_unbind_clears() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "opendive_target_persist_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let path = tmp_dir.join("session_targets.json");
+        let sample = json!({
+            "conv-dead": {
+                "hwnd": 0x7FFF_DEADusize,
+                "pid": 999999u32,
+                "exe_name": "nonexistent.exe",
+                "title": "Ghost Window",
+                "class_name": "GhostClass",
+                "mode": "native_hook"
+            }
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&sample).unwrap()).unwrap();
+
+        let mgr = TargetManager::new();
+        mgr.enable_persistence(path.clone());
+        assert_eq!(mgr.restore_persisted_targets(), 0);
+        assert!(mgr.current_for("conv-dead").is_none());
+
+        mgr.unbind_for("conv-dead");
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(after, json!({}));
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&tmp_dir);
     }
 
     #[test]
