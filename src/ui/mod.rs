@@ -399,6 +399,25 @@ impl AppState {
         record_override: Option<bool>,
         auto_continue_override: Option<bool>,
     ) {
+        self.start_session_with_summary(
+            conversation_id,
+            prompt,
+            prior_history,
+            None,
+            record_override,
+            auto_continue_override,
+        );
+    }
+
+    fn start_session_with_summary(
+        &mut self,
+        conversation_id: String,
+        prompt: String,
+        prior_history: Vec<crate::core::accounts::AgentChatMessage>,
+        precomputed_summary: Option<String>,
+        record_override: Option<bool>,
+        auto_continue_override: Option<bool>,
+    ) {
         // Stop any previous run of this same logical conversation and clear stale frames.
         self.stop_session_for(&conversation_id);
         self.shared.clear_latest_frame_for(&conversation_id);
@@ -455,6 +474,7 @@ impl AppState {
             idle_continue_secs: settings.idle_continue_secs,
             idle_stop_secs: settings.idle_stop_secs,
             prior_history,
+            precomputed_summary,
         };
 
         let connecting_label = if let Some(b) = bound {
@@ -860,7 +880,7 @@ impl AppState {
             }
         }
         let mut finished_ids: Vec<(String, UiPhase)> = Vec::new();
-        let mut auto_reset_ids: Vec<(String, String)> = Vec::new();
+        let mut auto_reset_ids: Vec<(String, String, Option<String>)> = Vec::new();
         for (cid, ev) in drained {
             match ev {
                 UiEvent::Connecting(msg) => {
@@ -944,8 +964,11 @@ impl AppState {
                     }
                     self.sync_pill_phase();
                 }
-                UiEvent::AutoReset { reason } => {
-                    auto_reset_ids.push((cid, reason));
+                UiEvent::AutoReset {
+                    reason,
+                    precomputed_summary,
+                } => {
+                    auto_reset_ids.push((cid, reason, precomputed_summary));
                 }
                 UiEvent::Finished(msg) => {
                     if !matches!(msg.as_str(), "" | "Done" | "Stopped" | "Disconnected" | "Cancelled") {
@@ -960,7 +983,7 @@ impl AppState {
                 }
             }
         }
-        for (cid, _reason) in auto_reset_ids {
+        for (cid, _reason, precomputed_summary) in auto_reset_ids {
             let (rec_ov, ac_ov, old_binding, old_label) = self
                 .sessions
                 .remove(&cid)
@@ -998,10 +1021,11 @@ impl AppState {
                 .into_iter()
                 .filter(|item| item.conversation_id == cid && item.role != "recording")
                 .collect();
-            self.start_session_with_history(
+            self.start_session_with_summary(
                 cid,
                 String::new(),
                 prior_history,
+                precomputed_summary,
                 rec_ov,
                 ac_ov,
             );

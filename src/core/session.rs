@@ -41,11 +41,12 @@ pub enum UiEvent {
         frames_sent: u64,
         bytes_sent: u64,
     },
-    /// Current Skydive WebRTC session reached `AUTO_RESET_MESSAGE_LIMIT` (300) items;
-    /// tear down old RTC session while keeping all UI history intact, summarize recent 300
-    /// AI text / user instructions via `gpt-6.3-astra (low)`, and launch a fresh WebRTC session.
+    /// Current Skydive WebRTC session reached `AUTO_RESET_MESSAGE_LIMIT` (300) items (or detected a
+    /// live target-binding change); tear down old RTC session while keeping all UI history intact,
+    /// and launch a fresh WebRTC session immediately using `precomputed_summary` when already ready.
     AutoReset {
         reason: String,
+        precomputed_summary: Option<String>,
     },
     Finished(String),
     Error(String),
@@ -84,6 +85,9 @@ pub struct SessionConfig {
     /// summarizes them asynchronously with `gpt-6.3-astra` (`low`) via the account pool and uses
     /// that concise summary as the first prompt of the fresh WebRTC session (history is never cleared).
     pub prior_history: Vec<AgentChatMessage>,
+    /// Optional precomputed `gpt-6.3-astra (low)` summary generated in the background while the
+    /// previous live session kept operating (eliminates multi-second game freeze during 300-step reset).
+    pub precomputed_summary: Option<String>,
 }
 
 impl Default for SessionConfig {
@@ -109,6 +113,7 @@ impl Default for SessionConfig {
             idle_continue_secs: 15,
             idle_stop_secs: 60,
             prior_history: Vec::new(),
+            precomputed_summary: None,
         }
     }
 }
@@ -538,10 +543,41 @@ pub async fn run_session(
         return summary;
     }
 
-    // If this logical conversation already has prior history (session reset / resume after stop),
-    // summarize it concisely via the account pool's `gpt-6.3-astra` (`reasoning.effort = "low"`)
-    // and use that short summary as the first prompt of the fresh Skydive session without clearing history.
-    let effective_prompt = if !cfg.prior_history.is_empty() {
+    // If this logical conversation already has a precomputed summary (generated in the background
+    // while the previous live session kept playing), use it immediately with ZERO extra wait.
+    // Otherwise, summarize `prior_history` via `gpt-6.3-astra` (`reasoning.effort = "low"`).
+    let effective_prompt = if let Some(summary_text) = cfg
+        .precomputed_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    {
+        logx::info(
+            "SUMMARY",
+            &format!(
+                "Using precomputed {} ({}) summary ({} chars) for zero-stall reset",
+                crate::net::classifier::SUMMARY_MODEL,
+                crate::net::classifier::SUMMARY_REASONING_EFFORT,
+                summary_text.chars().count()
+            ),
+        );
+        shared_state.push_agent_message_for(
+            &conv_id,
+            "system",
+            format!(
+                "{}{}",
+                crate::net::classifier::SUMMARY_NOTICE_PREFIX,
+                summary_text
+            ),
+        );
+        let latest = cfg.prompt.trim();
+        if latest.is_empty() {
+            summary_text
+        } else {
+            format!("{}\n\n最新指令：{}", summary_text, latest)
+        }
+    } else if !cfg.prior_history.is_empty() {
         emit(UiEvent::Connecting(
             "正在用 gpt-6.3-astra (low) 总结前文上下文…".to_string(),
         ));
@@ -1187,6 +1223,9 @@ pub async fn run_session(
     let mut auto_continues: u32 = 0;
     let mut last_auto_seq: u64 = 0;
     let mut auto_reset_reason: Option<String> = None;
+    let mut precomputed_summary: Option<String> = None;
+    let mut pending_summary_rx: Option<tokio::sync::oneshot::Receiver<String>> = None;
+    let mut bg_summary_started = false;
 
     while !stop_flag.load(Ordering::Relaxed)
         && !exec_finished.load(Ordering::Relaxed)
@@ -1195,14 +1234,49 @@ pub async fn run_session(
         let session_items = exec_count.load(Ordering::Relaxed)
             + note_seq.load(Ordering::Relaxed) as usize
             + auto_continues as usize;
-        if session_items >= AUTO_RESET_MESSAGE_LIMIT {
-            let reason = format!(
-                "单次 Skydive 会话已达 {} 条操作/回复（上限 {}），自动重置并压缩上下文",
-                session_items, AUTO_RESET_MESSAGE_LIMIT
+        if session_items >= AUTO_RESET_MESSAGE_LIMIT && !bg_summary_started {
+            bg_summary_started = true;
+            logx::info(
+                "SESSION",
+                &format!(
+                    "单次 Skydive 会话已达 {} 条（上限 {}）：保持 Skydive 持续运行，后台启动 {} ({}) 总结，总结完成后立即无缝重置",
+                    session_items,
+                    AUTO_RESET_MESSAGE_LIMIT,
+                    crate::net::classifier::SUMMARY_MODEL,
+                    crate::net::classifier::SUMMARY_REASONING_EFFORT
+                ),
             );
-            logx::info("SESSION", &reason);
-            auto_reset_reason = Some(reason);
-            break;
+            let prior_snapshot: Vec<AgentChatMessage> = shared_state
+                .agent_history()
+                .into_iter()
+                .filter(|item| item.conversation_id == conv_id && item.role != "recording")
+                .collect();
+            let shared_bg = shared_state.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+            pending_summary_rx = Some(rx);
+            tokio::spawn(async move {
+                let summary_text = match crate::net::classifier::summarize_history_with_pool(
+                    &shared_bg,
+                    &prior_snapshot,
+                )
+                .await
+                {
+                    Ok(text) => text,
+                    Err(e) => {
+                        logx::warn(
+                            "SUMMARY",
+                            &format!(
+                                "Background pre-summary via {} ({}) failed ({}); falling back to clean non-action summary",
+                                crate::net::classifier::SUMMARY_MODEL,
+                                crate::net::classifier::SUMMARY_REASONING_EFFORT,
+                                e
+                            ),
+                        );
+                        crate::net::classifier::build_fallback_resume_prompt(&prior_snapshot, "")
+                    }
+                };
+                let _ = tx.send(summary_text);
+            });
         }
         if let Some(dl) = deadline {
             if Instant::now() >= dl {
@@ -1226,6 +1300,39 @@ pub async fn run_session(
         }
 
         tokio::select! {
+            summary_res = async {
+                match pending_summary_rx.as_mut() {
+                    Some(rx) => rx.await,
+                    None => std::future::pending().await,
+                }
+            }, if pending_summary_rx.is_some() => {
+                let total_items = exec_count.load(Ordering::Relaxed)
+                    + note_seq.load(Ordering::Relaxed) as usize
+                    + auto_continues as usize;
+                match summary_res {
+                    Ok(summary_text) => {
+                        let reason = format!(
+                            "后台 {} ({}) 总结已完成（当前累计 {} 条），立即无缝重置并切换新会话",
+                            crate::net::classifier::SUMMARY_MODEL,
+                            crate::net::classifier::SUMMARY_REASONING_EFFORT,
+                            total_items
+                        );
+                        logx::info("SESSION", &reason);
+                        precomputed_summary = Some(summary_text);
+                        auto_reset_reason = Some(reason);
+                        break;
+                    }
+                    Err(_) => {
+                        let reason = format!(
+                            "单次 Skydive 会话已达 {} 条，触发自动重置",
+                            total_items
+                        );
+                        logx::warn("SESSION", &reason);
+                        auto_reset_reason = Some(reason);
+                        break;
+                    }
+                }
+            }
             _ = idle_tick.tick() => {
                 let idle = last_activity.elapsed();
 
@@ -1610,7 +1717,9 @@ pub async fn run_session(
     }
 
     rtc.request_stats();
-    tokio::time::sleep(Duration::from_millis(260)).await;
+    if auto_reset_reason.is_none() {
+        tokio::time::sleep(Duration::from_millis(260)).await;
+    }
     let final_stats = rtc.stats();
     if let Some(mut m) = mic.take() {
         m.stop();
@@ -1658,7 +1767,10 @@ pub async fn run_session(
         if still_current {
             shared_state.set_live_status_for(&conv_id, "Connecting", None, None);
         }
-        emit(UiEvent::AutoReset { reason });
+        emit(UiEvent::AutoReset {
+            reason,
+            precomputed_summary,
+        });
     } else if summary.finished {
         if still_current {
             shared_state.set_live_status_for(&conv_id, "Done", None, None);
