@@ -158,6 +158,7 @@ pub const IDC_IBEAM: *const u16 = 32513 as *const u16;
 pub const CS_DBLCLKS: UINT = 0x0008;
 pub const TME_LEAVE: DWORD = 0x0000_0002;
 pub const GWL_EXSTYLE: i32 = -20;
+pub const GW_OWNER: UINT = 4;
 
 // Registry
 pub const HKEY_CURRENT_USER: HKEY = (-2_147_483_647isize) as HKEY;
@@ -447,6 +448,7 @@ extern "system" {
     pub fn TrackMouseEvent(lpEventTrack: *mut TRACKMOUSEEVENT) -> BOOL;
     pub fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
     pub fn GetWindowLongPtrW(hWnd: HWND, nIndex: i32) -> isize;
+    pub fn GetWindow(hWnd: HWND, uCmd: UINT) -> HWND;
     pub fn SetProcessDPIAware() -> BOOL;
     pub fn DrawTextW(
         hdc: HDC,

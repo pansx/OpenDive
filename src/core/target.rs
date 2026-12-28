@@ -126,12 +126,51 @@ fn read_process_exe_name(pid: u32) -> String {
     }
 }
 
+struct EnumWindowCandidate {
+    info: WindowInfo,
+    has_owner: bool,
+    is_layered: bool,
+    is_transparent: bool,
+}
+
+/// Filter out click-through transparent overlays and owned layered HUD overlays when the same
+/// process already exposes a real non-layered primary window (e.g. Qt5 cloud game clients like
+/// `Zenless Zone Zero Cloud.exe` which stack 2 layered overlays above their main `RenderWindow`).
+fn filter_overlay_candidates(candidates: Vec<EnumWindowCandidate>) -> Vec<WindowInfo> {
+    let primary_pids: std::collections::HashSet<u32> = candidates
+        .iter()
+        .filter(|c| !c.has_owner && !c.is_layered && !c.is_transparent && c.info.pid != 0)
+        .map(|c| c.info.pid)
+        .collect();
+
+    let mut kept: Vec<EnumWindowCandidate> = candidates
+        .into_iter()
+        .filter(|c| {
+            // Click-through layered overlays (`WS_EX_LAYERED | WS_EX_TRANSPARENT`) cannot receive input.
+            if c.is_layered && c.is_transparent {
+                return false;
+            }
+            // Owned layered overlays (HUD / floating toolbar shells) shadow the real main window
+            // of the same process in Z-order; drop them when the real primary window is present.
+            if c.has_owner && c.is_layered && primary_pids.contains(&c.info.pid) {
+                return false;
+            }
+            true
+        })
+        .collect();
+
+    // Preserve relative Z-order among primary windows, while putting non-owned/non-layered windows
+    // ahead of any remaining owned/layered auxiliary windows within the same process.
+    kept.sort_by_key(|c| (c.has_owner, c.is_layered));
+    kept.into_iter().map(|c| c.info).collect()
+}
+
 /// Enumerate all visible top-level Win32 windows with process filename (`exe_name`) and title,
-/// excluding OpenDive's own floating pill window. Includes minimized windows so users can search
-/// and locate any running HWND.
+/// excluding OpenDive's own floating pill window and non-interactive layered overlays. Includes
+/// minimized windows so users can search and locate any running HWND.
 pub fn list_top_level_windows() -> Vec<WindowInfo> {
     unsafe extern "system" fn enum_cb(hwnd: win32::HWND, lp: win32::LPARAM) -> win32::BOOL {
-        let out = &mut *(lp as *mut Vec<WindowInfo>);
+        let out = &mut *(lp as *mut Vec<EnumWindowCandidate>);
         if win32::IsWindowVisible(hwnd) == 0 {
             return 1;
         }
@@ -156,32 +195,41 @@ pub fn list_top_level_windows() -> Vec<WindowInfo> {
         if title.is_empty() && (client_w < 64 || client_h < 64) {
             return 1;
         }
-        out.push(WindowInfo {
-            hwnd: hwnd as usize,
-            title: if title.is_empty() {
-                format!("{} (0x{:X})", exe_name, hwnd as usize)
-            } else {
-                title
+        let ex_style = win32::GetWindowLongPtrW(hwnd, win32::GWL_EXSTYLE) as usize as u32;
+        let has_owner = !win32::GetWindow(hwnd, win32::GW_OWNER).is_null();
+        let is_layered = (ex_style & win32::WS_EX_LAYERED) != 0;
+        let is_transparent = (ex_style & win32::WS_EX_TRANSPARENT) != 0;
+        out.push(EnumWindowCandidate {
+            info: WindowInfo {
+                hwnd: hwnd as usize,
+                title: if title.is_empty() {
+                    format!("{} (0x{:X})", exe_name, hwnd as usize)
+                } else {
+                    title
+                },
+                exe_name,
+                class_name,
+                pid,
+                client_w,
+                client_h,
+                is_minimized,
+                is_visible: true,
             },
-            exe_name,
-            class_name,
-            pid,
-            client_w,
-            client_h,
-            is_minimized,
-            is_visible: true,
+            has_owner,
+            is_layered,
+            is_transparent,
         });
         1
     }
 
-    let mut windows: Vec<WindowInfo> = Vec::new();
+    let mut candidates: Vec<EnumWindowCandidate> = Vec::new();
     unsafe {
         win32::EnumWindows(
             Some(enum_cb),
-            (&mut windows as *mut Vec<WindowInfo>) as win32::LPARAM,
+            (&mut candidates as *mut Vec<EnumWindowCandidate>) as win32::LPARAM,
         );
     }
-    windows
+    filter_overlay_candidates(candidates)
 }
 
 struct ActiveTarget {
@@ -832,6 +880,35 @@ mod tests {
         assert!(mgr.bind_for("conv-a", 12345, TargetBindMode::Desktop).is_err());
         assert!(mgr.current_for("conv-b").is_none());
         assert_eq!(mgr.all_statuses_json(), json!({}));
+    }
+
+    #[test]
+    fn test_filter_overlay_candidates_prefers_real_main_window() {
+        let make = |hwnd: usize, pid: u32, has_owner: bool, is_layered: bool, is_transparent: bool| {
+            EnumWindowCandidate {
+                info: WindowInfo {
+                    hwnd,
+                    title: "云·绝区零".to_string(),
+                    exe_name: "Zenless Zone Zero Cloud.exe".to_string(),
+                    class_name: "Qt51518QWindowIcon".to_string(),
+                    pid,
+                    client_w: 1920,
+                    client_h: 1080,
+                    is_minimized: false,
+                    is_visible: true,
+                },
+                has_owner,
+                is_layered,
+                is_transparent,
+            }
+        };
+        let filtered = filter_overlay_candidates(vec![
+            make(0x98C0CCA, 22224, true, true, false),  // owned layered HUD overlay
+            make(0x70D18, 22224, true, true, true),     // click-through transparent overlay
+            make(0x440D6A, 22224, false, false, false), // real main window with RenderWindow
+        ]);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].hwnd, 0x440D6A);
     }
 
     #[test]
