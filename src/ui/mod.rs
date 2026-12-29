@@ -404,6 +404,7 @@ impl AppState {
             prompt,
             prior_history,
             None,
+            0,
             record_override,
             auto_continue_override,
         );
@@ -415,6 +416,7 @@ impl AppState {
         prompt: String,
         prior_history: Vec<crate::core::accounts::AgentChatMessage>,
         precomputed_summary: Option<String>,
+        reconnect_attempt: u32,
         record_override: Option<bool>,
         auto_continue_override: Option<bool>,
     ) {
@@ -475,6 +477,7 @@ impl AppState {
             idle_stop_secs: settings.idle_stop_secs,
             prior_history,
             precomputed_summary,
+            reconnect_attempt,
         };
 
         let connecting_label = if let Some(b) = bound {
@@ -639,7 +642,12 @@ impl AppState {
 
     fn on_action_button(&mut self) {
         if self.is_active() {
+            let active_ids: Vec<String> = self.sessions.keys().cloned().collect();
             self.stop_session_internal();
+            for cid in active_ids {
+                self.shared
+                    .push_agent_message_for(&cid, "system", "已手动停止当前会话".to_string());
+            }
             self.phase = UiPhase::Finished("Stopped".to_string());
             self.dirty = true;
             self.render();
@@ -733,10 +741,26 @@ impl AppState {
         for stop_target in self.shared.take_web_stop_requests() {
             match stop_target {
                 Some(cid) => {
+                    let was_running = self.sessions.contains_key(&cid);
                     self.stop_session_for(&cid);
+                    if was_running {
+                        self.shared.push_agent_message_for(
+                            &cid,
+                            "system",
+                            "已手动停止当前会话".to_string(),
+                        );
+                    }
                 }
                 None => {
+                    let active_ids: Vec<String> = self.sessions.keys().cloned().collect();
                     self.stop_session_internal();
+                    for cid in active_ids {
+                        self.shared.push_agent_message_for(
+                            &cid,
+                            "system",
+                            "已手动停止当前会话".to_string(),
+                        );
+                    }
                 }
             }
             if self.sessions.is_empty() {
@@ -880,7 +904,7 @@ impl AppState {
             }
         }
         let mut finished_ids: Vec<(String, UiPhase)> = Vec::new();
-        let mut auto_reset_ids: Vec<(String, String, Option<String>)> = Vec::new();
+        let mut auto_reset_ids: Vec<(String, String, Option<String>, u32)> = Vec::new();
         for (cid, ev) in drained {
             match ev {
                 UiEvent::Connecting(msg) => {
@@ -967,12 +991,22 @@ impl AppState {
                 UiEvent::AutoReset {
                     reason,
                     precomputed_summary,
+                    reconnect_attempt,
                 } => {
-                    auto_reset_ids.push((cid, reason, precomputed_summary));
+                    auto_reset_ids.push((cid, reason, precomputed_summary, reconnect_attempt));
                 }
                 UiEvent::Finished(msg) => {
-                    if !matches!(msg.as_str(), "" | "Done" | "Stopped" | "Disconnected" | "Cancelled") {
-                        self.shared.push_agent_message_for(&cid, "system", msg.clone());
+                    let display_notice = match msg.trim() {
+                        "" | "Cancelled" => None,
+                        "Done" => Some("任务已完成（Done）".to_string()),
+                        "Stopped" => Some("会话已停止".to_string()),
+                        "Disconnected" => {
+                            Some("连接已断开（WebRTC DataChannel closed）".to_string())
+                        }
+                        other => Some(other.to_string()),
+                    };
+                    if let Some(notice) = display_notice {
+                        self.shared.push_agent_message_for(&cid, "system", notice);
                     }
                     finished_ids.push((cid, UiPhase::Finished(msg)));
                 }
@@ -983,7 +1017,7 @@ impl AppState {
                 }
             }
         }
-        for (cid, _reason, precomputed_summary) in auto_reset_ids {
+        for (cid, _reason, precomputed_summary, reconnect_attempt) in auto_reset_ids {
             let (rec_ov, ac_ov, old_binding, old_label) = self
                 .sessions
                 .remove(&cid)
@@ -1026,6 +1060,7 @@ impl AppState {
                 String::new(),
                 prior_history,
                 precomputed_summary,
+                reconnect_attempt,
                 rec_ov,
                 ac_ov,
             );

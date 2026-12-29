@@ -41,12 +41,14 @@ pub enum UiEvent {
         frames_sent: u64,
         bytes_sent: u64,
     },
-    /// Current Skydive WebRTC session reached `AUTO_RESET_MESSAGE_LIMIT` (300) items (or detected a
-    /// live target-binding change); tear down old RTC session while keeping all UI history intact,
-    /// and launch a fresh WebRTC session immediately using `precomputed_summary` when already ready.
+    /// Current Skydive WebRTC session reached `AUTO_RESET_MESSAGE_LIMIT` (300) items, detected a
+    /// live target-binding change, or hit an unexpected WebRTC disconnect while `auto_continue` is
+    /// enabled; tear down old RTC session while keeping all UI history intact, and launch a fresh
+    /// WebRTC session immediately using `precomputed_summary` when already ready.
     AutoReset {
         reason: String,
         precomputed_summary: Option<String>,
+        reconnect_attempt: u32,
     },
     Finished(String),
     Error(String),
@@ -55,6 +57,10 @@ pub enum UiEvent {
 /// Automatically reset and compact Skydive WebRTC context after this many executed commands /
 /// AI messages / auto-continues within a single live WebRTC session (UI history is never cleared).
 pub const AUTO_RESET_MESSAGE_LIMIT: usize = 300;
+
+/// Maximum consecutive auto-reconnect attempts on unexpected WebRTC disconnect when no new
+/// commands/replies were received (resets to 0 whenever a session makes real progress).
+pub const MAX_DISCONNECT_RECONNECTS: u32 = 3;
 
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
@@ -88,6 +94,8 @@ pub struct SessionConfig {
     /// Optional precomputed `gpt-6.3-astra (low)` summary generated in the background while the
     /// previous live session kept operating (eliminates multi-second game freeze during 300-step reset).
     pub precomputed_summary: Option<String>,
+    /// Consecutive unexpected-disconnect auto-reconnect count (0 for normal/progressing sessions).
+    pub reconnect_attempt: u32,
 }
 
 impl Default for SessionConfig {
@@ -114,6 +122,7 @@ impl Default for SessionConfig {
             idle_stop_secs: 60,
             prior_history: Vec::new(),
             precomputed_summary: None,
+            reconnect_attempt: 0,
         }
     }
 }
@@ -1226,6 +1235,8 @@ pub async fn run_session(
     let mut precomputed_summary: Option<String> = None;
     let mut pending_summary_rx: Option<tokio::sync::oneshot::Receiver<String>> = None;
     let mut bg_summary_started = false;
+    let mut explicit_finish_emitted = false;
+    let mut unexpected_disconnect = false;
 
     while !stop_flag.load(Ordering::Relaxed)
         && !exec_finished.load(Ordering::Relaxed)
@@ -1293,6 +1304,8 @@ pub async fn run_session(
         if let Some(dl) = deadline {
             if Instant::now() >= dl {
                 logx::info("SESSION", "Timeout reached");
+                emit(UiEvent::Finished("达到会话超时上限，已停止".to_string()));
+                explicit_finish_emitted = true;
                 break;
             }
         }
@@ -1425,6 +1438,7 @@ pub async fn run_session(
                         format!("Idle {}s, stopped: {}", idle_stop.as_secs(), last_msg)
                     };
                     emit(UiEvent::Finished(stopped));
+                    explicit_finish_emitted = true;
                     break;
                 }
 
@@ -1524,6 +1538,7 @@ pub async fn run_session(
                                 format!("无法继续：{}", last_msg)
                             };
                             emit(UiEvent::Finished(stopped));
+                            explicit_finish_emitted = true;
                             break;
                         }
                         None => {
@@ -1710,6 +1725,7 @@ pub async fn run_session(
                     }
                     Ok(Some(RtcEvent::DataChannelClosed)) | Ok(None) => {
                         logx::info("RTC", "DataChannel closed");
+                        unexpected_disconnect = true;
                         break;
                     }
                     Err(_) => {}
@@ -1775,6 +1791,12 @@ pub async fn run_session(
     drop(_session_input_lock);
 
     let still_current = shared_state.is_current_session_run(&conv_id, run_gen);
+    let rtc_closed_unexpectedly = (unexpected_disconnect || rtc.shared().closed.load(Ordering::Relaxed))
+        && !stop_flag.load(Ordering::Relaxed)
+        && !summary.finished
+        && !explicit_finish_emitted
+        && auto_reset_reason.is_none();
+
     if let Some(reason) = auto_reset_reason.filter(|_| !stop_flag.load(Ordering::Relaxed)) {
         if still_current {
             shared_state.set_live_status_for(&conv_id, "Connecting", None, None);
@@ -1782,7 +1804,60 @@ pub async fn run_session(
         emit(UiEvent::AutoReset {
             reason,
             precomputed_summary,
+            reconnect_attempt: 0,
         });
+    } else if rtc_closed_unexpectedly && auto_continue_enabled {
+        let had_progress =
+            summary.commands_executed > 0 || note_seq.load(Ordering::Relaxed) > 0;
+        let next_attempt = next_disconnect_reconnect_attempt(cfg.reconnect_attempt, had_progress);
+        if next_attempt <= MAX_DISCONNECT_RECONNECTS {
+            let backoff_secs = disconnect_reconnect_backoff_secs(next_attempt);
+            let notice = format!(
+                "检测到 WebRTC 连接意外断开（DataChannel closed），已开启自动继续，{} 秒后自动重连续跑（第 {}/{} 次）…",
+                backoff_secs, next_attempt, MAX_DISCONNECT_RECONNECTS
+            );
+            logx::warn("SESSION", &notice);
+            shared_state.push_agent_message_for(&conv_id, "system", notice.clone());
+            if still_current {
+                shared_state.set_live_status_for(&conv_id, "Connecting", None, None);
+            }
+            let wait_deadline = Instant::now() + Duration::from_secs(backoff_secs);
+            while Instant::now() < wait_deadline && !stop_flag.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if stop_flag.load(Ordering::Relaxed) {
+                if shared_state.is_current_session_run(&conv_id, run_gen) {
+                    shared_state.set_live_status_for(&conv_id, "Stopped", None, None);
+                }
+                emit(UiEvent::Finished("Stopped".to_string()));
+            } else {
+                let prior_snapshot: Vec<AgentChatMessage> = shared_state
+                    .agent_history()
+                    .into_iter()
+                    .filter(|item| item.conversation_id == conv_id && item.role != "recording")
+                    .collect();
+                let reused = crate::net::classifier::reusable_previous_summary(&prior_snapshot);
+                emit(UiEvent::AutoReset {
+                    reason: notice,
+                    precomputed_summary: reused,
+                    reconnect_attempt: next_attempt,
+                });
+            }
+        } else {
+            let msg = format!(
+                "连接已断开（WebRTC DataChannel closed，连续自动重连 {} 次仍无进展，已停止）",
+                MAX_DISCONNECT_RECONNECTS
+            );
+            logx::warn("SESSION", &msg);
+            if still_current {
+                shared_state.set_live_status_for(&conv_id, "Disconnected", None, None);
+            }
+            emit(UiEvent::Finished(msg));
+        }
+    } else if explicit_finish_emitted {
+        if still_current {
+            shared_state.set_live_status_for(&conv_id, "Stopped", None, None);
+        }
     } else if summary.finished {
         if still_current {
             shared_state.set_live_status_for(&conv_id, "Done", None, None);
@@ -1797,14 +1872,44 @@ pub async fn run_session(
         if still_current {
             shared_state.set_live_status_for(&conv_id, "Disconnected", None, None);
         }
-        emit(UiEvent::Finished("Disconnected".to_string()));
+        emit(UiEvent::Finished(
+            "连接已断开（WebRTC DataChannel closed）".to_string(),
+        ));
     }
     summary
+}
+
+fn next_disconnect_reconnect_attempt(prev_attempt: u32, had_progress: bool) -> u32 {
+    if had_progress {
+        1
+    } else {
+        prev_attempt.saturating_add(1)
+    }
+}
+
+fn disconnect_reconnect_backoff_secs(attempt: u32) -> u64 {
+    (attempt.clamp(1, 5) as u64) * 2
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_disconnect_reconnect_attempt_and_backoff() {
+        // First disconnect after real progress starts at attempt 1 with 2s backoff.
+        assert_eq!(next_disconnect_reconnect_attempt(0, true), 1);
+        assert_eq!(next_disconnect_reconnect_attempt(2, true), 1);
+        // Consecutive disconnects with zero progress escalate up to MAX_DISCONNECT_RECONNECTS + 1.
+        assert_eq!(next_disconnect_reconnect_attempt(0, false), 1);
+        assert_eq!(next_disconnect_reconnect_attempt(1, false), 2);
+        assert_eq!(next_disconnect_reconnect_attempt(2, false), 3);
+        assert_eq!(next_disconnect_reconnect_attempt(3, false), 4);
+        assert!(next_disconnect_reconnect_attempt(3, false) > MAX_DISCONNECT_RECONNECTS);
+        assert_eq!(disconnect_reconnect_backoff_secs(1), 2);
+        assert_eq!(disconnect_reconnect_backoff_secs(2), 4);
+        assert_eq!(disconnect_reconnect_backoff_secs(3), 6);
+    }
 
     #[test]
     fn test_split_utf8_chunks_respects_boundaries_and_limit() {
